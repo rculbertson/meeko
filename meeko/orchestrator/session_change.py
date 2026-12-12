@@ -30,15 +30,12 @@ async def apply_post_turn_session_change(
     session_id: str | None,
     fire_summary: Callable[[str | None], None],
 ) -> State:
-    """Apply pending session-management actions queued during the last turn.
+    """Apply the session action requested during the last turn and
+    return the next State.
 
-    Returns the next State to enter. `claude.session_id` tracks the live
-    bound row internally (cleared by `reset_session`, rebound by
-    `rebind_session`), so the caller never needs to thread the id back
-    out. `should_load` can coexist with `should_end` (chain: finalize
-    current then load a prior one in one turn). When the current session
-    has no turns yet (session_id is None — lazy creation hasn't fired),
-    there's nothing to summarize; `fire_summary` no-ops on None.
+    A load requested alongside an end still finalizes the current session,
+    then loads the other. `session_id` is None when the session has no
+    turns yet; `fire_summary` ignores it.
     """
     if session_manager.should_load():
         target_id = session_manager.get_load_target()
@@ -49,13 +46,8 @@ async def apply_post_turn_session_change(
                 "load_session: fired summary for abandoned %s",
                 session_id[:8],
             )
-        # Rebind the runtime profile (system prompt + voice) to match
-        # the loaded session's persisted profile_name before swapping
-        # history, so subsequent turns persist back into a row whose
-        # profile_name matches what is actually driving the model. A
-        # missing row would mean Sonnet handed us a bogus id (or the
-        # session got deleted between list_sessions and load_session) —
-        # abort rather than binding Claude to a nonexistent session.
+        # The row can vanish between the tool call and now; abort rather
+        # than bind Claude to a missing session.
         target_row = await store.get_session(target_id)
         if target_row is None:
             logger.error(

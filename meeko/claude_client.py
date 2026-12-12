@@ -101,15 +101,10 @@ def _with_caller(
 ) -> BetaContentBlockParam:
     """Carry a block's ``caller`` through serialization when it has one.
 
-    `web_search_20260209`'s dynamic filtering lets Sonnet call
-    `web_search` from *inside* `code_execution`; each nested block then
-    carries ``caller: {"tool_id": <the code_execution id>, ...}`` tying
-    it back to that call. Rebuilding the block from canonical fields
-    alone drops it, and the API then reads the outer `code_execution`'s
-    result as missing and 400s the whole request — both on a
-    `pause_turn` resume and on the next ordinary turn of the session.
-    Verified by replaying a captured paused turn with and without the
-    field: identical otherwise, 400 without it, accepted with it.
+    With dynamic filtering, `web_search` runs inside `code_execution`,
+    and each nested block's ``caller.tool_id`` points at that call.
+    Without it the API reads the `code_execution` result as missing and
+    rejects every later request in the session with a 400.
     """
     caller = getattr(block, "caller", None)
     if caller is None:
@@ -130,10 +125,8 @@ def _serialize_block(block: Any) -> BetaContentBlockParam:
     if block.type == "text":
         return {"type": "text", "text": block.text}
     if block.type == "tool_use":
-        # Client tools can carry `caller` too, once programmatic tool
-        # calling is enabled (`allowed_callers`). Meeko doesn't declare
-        # it today, so this is symmetry, not a live path — but leaving
-        # it out would reproduce the same 400 silently if it ever is.
+        # Client tools carry `caller` only under programmatic tool calling
+        # (`allowed_callers`), which Meeko doesn't enable yet.
         return _with_caller(
             {
                 "type": "tool_use",
@@ -262,20 +255,11 @@ def _system_blocks(
     latitude: float | None = None,
     longitude: float | None = None,
 ) -> list[BetaTextBlockParam]:
-    """Wrap the profile's system prompt with a cache breakpoint and append
-    a small dynamic block carrying today's local date.
+    """System blocks: optional location, the profile prompt, then today's date.
 
-    When `latitude` and `longitude` are both set, a stable location
-    block is prepended so Sonnet can answer location-aware questions
-    (sunset, regional context, etc.) without the user mentioning where
-    they are. That block sits inside the cached prefix — coords are
-    stable per host, so they ride the same cache as the profile prompt.
-
-    The profile prompt is stable per session, so a cache_control on it
-    caches the entire `tools + profile prompt` prefix. The trailing
-    today block is recomputed per turn (see ``_today_block``); it sits
-    after the cache breakpoint so cache hits aren't invalidated by the
-    daily date change.
+    The cache breakpoint sits on the profile prompt, so the stable
+    `tools + location + prompt` prefix is cached and the per-turn date
+    block after it can't invalidate it.
     """
     blocks: list[BetaTextBlockParam] = []
     if latitude is not None and longitude is not None:
@@ -306,11 +290,8 @@ def _with_cache_breakpoint(
             {"type": "text", "text": content, "cache_control": _CACHE_CONTROL}
         ]
     else:
-        # list[block] — copy the list and re-emit the final block with cache_control.
-        # Stored blocks are always dicts (see _serialize_block), though the
-        # SDK's union also admits its response models. Not every block type
-        # declares cache_control, hence the cast; the API accepts it on the
-        # ones Meeko sends.
+        # Not every block type declares cache_control, hence the cast; the
+        # API accepts it on the ones Meeko sends.
         new_content = list(content)
         tail = new_content[-1]
         if isinstance(tail, dict):
@@ -365,44 +346,20 @@ def _drop_stranded_server_tool_uses(
     """Return a copy of `messages` with unanswered *server* tool uses
     dropped from every assistant message except the last one.
 
-    A `pause_turn` round ends mid-tool: its last block is a
-    `server_tool_use` with no result, because that's what the server is
-    still working on. Two cases, and they pull in opposite directions:
-
-    - **Resuming** that round, the paused content is the final message
-      and the trailing orphan is exactly what tells the server where to
-      pick up. Verified live: resume succeeds with it, and the docs say
-      the API detects the trailing `server_tool_use`.
-    - **Anything else following it** — a barge-in, an error, or the
-      round-budget flush, each of which commits the paused blocks and
-      then takes a new user turn — makes the API reject the request
-      outright::
+    A `pause_turn` round ends with a `server_tool_use` the server is
+    still working on. While that round is the last message, the orphan
+    tells the server where to resume. Once anything follows it (a new
+    user turn after a barge-in, an error, or the round budget running
+    out), the API rejects the request::
 
         `code_execution` tool use with id srvtoolu_... was found
         without a corresponding `code_execution_tool_result` block
 
-      and, because SQLite stores history verbatim, it would reject
-      every `--resume` of that session too.
-
-    Both shapes were verified by replaying a captured paused turn
-    against the API. A pause needs the server's 10-iteration limit, so
-    no test can provoke one on demand; the offline tests model the
-    shapes instead.
-
-    So the rule is positional: keep the orphan when it trails the whole
-    conversation, drop it once something follows. A server result can't
-    be fabricated the way `_pair_orphan_tool_uses` fabricates a client
-    one, so dropping is the only repair available. Blocks nested under a
-    dropped call (`caller.tool_id`) and any result addressed to one go
-    with it, so no block is left pointing at something that isn't there.
-
-    "Answered" is judged across the whole conversation, not per message.
-    Since each round commits its own blocks, a paused round's
-    `server_tool_use` and the result the continuation round returns for
-    it land in two *different* assistant messages; scoping the check to
-    one message would call that use stranded and drop it out from under
-    its own result. Like the client-side pairing, this happens on the
-    send-time view only, so stored history stays verbatim.
+    A server result can't be fabricated, so dropping is the only repair.
+    Blocks nested under a dropped call (`caller.tool_id`) and results
+    addressed to it go too. A use counts as answered if any message
+    answers it: a paused round and its continuation commit to different
+    assistant messages.
     """
     answered = _server_tool_result_ids(messages)
     out: list[BetaMessageParam] = []
@@ -457,12 +414,8 @@ def _stranded_ids(content: object, answered: set[str]) -> set[str]:
 
 
 def _blocks(content: object) -> list[dict[str, Any]]:
-    """The dict blocks of a message's content, ignoring anything else.
-
-    Stored history is JSON the type checker can't see into, and
-    `load_history` casts it in unchecked, so this guards rather than
-    assumes — as `_tool_use_ids` and `_with_cache_breakpoint` do.
-    """
+    """The dict blocks of a message's content. Stored history is loaded
+    unchecked, so anything else is skipped rather than assumed away."""
     if not isinstance(content, list):
         return []
     return [b for b in cast(list[Any], content) if isinstance(b, dict)]
@@ -482,21 +435,11 @@ def _belongs_to_stranded(block: object, stranded: set[str]) -> bool:
 def _repaired(messages: list[BetaMessageParam]) -> list[BetaMessageParam]:
     """The send-time view of `messages`, with both tool-pairing repairs.
 
-    Stored history is verbatim, so anything a cancelled turn left
-    half-finished is fixed here rather than in the exit paths that
-    created it. The two repairs are opposites because the tools are:
-    a client `tool_use` gets an interrupted result fabricated for it,
-    while a server one can only be dropped — we can't invent what the
-    server would have returned.
-
-    Pairing runs first because it can *append* a trailing user message,
-    and whether a stranded `server_tool_use` may stay depends on its
-    message still being last. Dropping first would decide that against
-    a list pairing then changes underneath it, re-exposing the orphan:
-    an assistant message holding both an unanswered `server_tool_use`
-    and an unanswered client `tool_use` would come out as the 400 shape
-    this function exists to prevent. Whether the API ever emits that
-    combination is unknown, which is reason enough not to depend on it.
+    Stored history stays verbatim; whatever a cancelled turn left
+    half-finished is fixed here instead of in each exit path. Pairing
+    runs first because it can append a trailing user message, and
+    whether a stranded `server_tool_use` may stay depends on its
+    message still being last.
     """
     return _drop_stranded_server_tool_uses(_pair_orphan_tool_uses(messages))
 
@@ -508,17 +451,10 @@ def _pair_orphan_tool_uses(
     answered by a `tool_result` in the message right after it.
 
     The API rejects any request containing an unanswered tool_use, so one
-    orphan would 400 every later turn of the session — and, because SQLite
-    stores history verbatim, every `--resume` of it too. (This one is a
-    real API rule, unlike the role-alternation the rest of this module
-    used to assume; it does not yet cover an unanswered *server* tool
-    use, which a `pause_turn` round leaves behind.) A cancel can
-    leave one behind: barge-in while a tool is running, or while
-    stream_turn is suspended at `yield tail` between committing the
-    tool_use and dispatching it. Rather than patch each exit path, the
-    missing results are filled in on the send-time view, like the cache
-    breakpoint, so stored history stays verbatim and sessions broken on
-    disk become resumable.
+    orphan would 400 every later turn of the session, and every
+    `--resume` of it. A barge-in leaves one behind when it lands while a
+    tool runs, or while stream_turn is suspended at `yield tail` between
+    committing the tool_use and dispatching it.
     """
     out: list[BetaMessageParam] = []
     pending: list[str] = []
@@ -630,30 +566,15 @@ class ClaudeClient:
         self._messages.append({"role": "user", "content": user_text})
         await self._persist("user", user_text)
 
-        # Every round commits its own blocks as they arrive, including
-        # a `pause_turn` round: the API combines consecutive same-role
-        # turns, so a paused round and its continuation land as one
-        # turn without being merged here, and a resume request ends
-        # with the paused content, which is what the server needs to
-        # pick up. `_drop_stranded_server_tool_uses` handles the one
-        # real constraint — the unanswered `server_tool_use` a paused
-        # round trails.
-        #
-        # Evidence: the same-role combining is checked live in
-        # tests/test_claude_api_contract.py; the paused-round shapes
-        # were verified by replaying a captured `pause_turn` against
-        # the API (resume with the orphan succeeds, a user turn after
-        # it 400s, and a continuation opens with the paused call's
-        # result) — see the commit messages on this change, since a
-        # pause can't be triggered on demand from a test.
+        # Every round, including a `pause_turn` round, commits its own
+        # blocks. The API merges consecutive same-role turns (checked
+        # live in tests/test_claude_api_contract.py), and a resume
+        # request must end with the paused content.
         for round_idx in range(MAX_TOOL_ROUNDS):
             api_start = time.perf_counter()
             ttft_ms: int | None = None
             buffer = ""
-            # Track text streamed in this round so a barge-in cancel
-            # can commit what Claude actually got through. Reset per
-            # round — completed rounds commit full assistant_blocks via
-            # the normal path.
+            # What this round streamed, committed if it ends early.
             streamed_text = ""
 
             try:
@@ -694,9 +615,7 @@ class ClaudeClient:
             self._log_round_usage(round_idx, api_start, final)
 
             if final.stop_reason == "pause_turn":
-                # Server-side tool still working. The committed blocks
-                # end with its unanswered `server_tool_use`, which is
-                # how the next request tells the server to resume.
+                # Server tool still running; the next request resumes it.
                 continue
 
             if final.stop_reason != "tool_use":
@@ -707,28 +626,17 @@ class ClaudeClient:
         logger.warning("Exceeded MAX_TOOL_ROUNDS without a text response")
 
     async def _commit_partial_assistant(self, streamed_text: str) -> None:
-        # Anything that terminates the stream early — barge-in
-        # (CancelledError), consumer-driven GeneratorExit, or a
-        # network/API error (Exception) — leaves this round's streamed
-        # text uncommitted. Record it so the transcript shows how far
-        # Claude got before the interruption, and so the next turn
-        # reads as a reply to something. Earlier rounds of the same
-        # turn are already committed on their own.
-        #
-        # Nothing streamed means nothing to record: the user message
-        # stands alone and the next user message merges with it, which
-        # the API accepts (tests/test_claude_api_contract.py). That
-        # reads better than a "…" turn Claude never said.
+        """Record what Claude got through before a barge-in, consumer
+        exit, or API error ended the round, so the next turn reads as a
+        reply to it. With nothing streamed, the next user message merges
+        with this one, which the API accepts."""
         text = streamed_text.strip()
         if not text:
             return
         partial: list[BetaContentBlockParam] = [{"type": "text", "text": text}]
         self._messages.append({"role": "assistant", "content": partial})
-        # Best-effort persistence: during process shutdown asyncio
-        # cleans up pending async generators after the SessionStore
-        # has already been closed, so the persist would crash on a
-        # closed DB. The in-memory commit above is what matters for
-        # next-turn correctness; the on-disk record is nice-to-have.
+        # Best-effort: at shutdown asyncio finalizes this generator after
+        # the store is closed.
         try:
             await self._persist("assistant", partial)
         except Exception:
@@ -740,19 +648,13 @@ class ClaudeClient:
     async def _commit_assistant(
         self, assistant_blocks: list[BetaContentBlockParam]
     ) -> None:
-        # Commit this round's blocks *before* the caller yields the
-        # trailing partial sentence. If the consumer cancels while
-        # suspended at `yield tail`, GeneratorExit fires outside
-        # stream_turn's try/except, and with the commit after the yield
-        # the round would go unrecorded. Fidelity, not validity — the
-        # API combines consecutive same-role turns either way (see
-        # tests/test_claude_api_contract.py).
+        # Called before stream_turn yields the trailing sentence: a cancel
+        # at that `yield` fires outside its try/except, and the round
+        # would go unrecorded.
         #
-        # SQLite is the verbatim source of truth, so strip the server's
-        # compaction summary before persisting and keep on-disk
-        # transcripts free of derived state. The block stays in-memory
-        # so the next turn's `messages=` payload includes it and the
-        # server doesn't re-summarize the prefix.
+        # The compaction summary stays in memory, so the server doesn't
+        # re-summarize the prefix, but not on disk, which keeps the
+        # verbatim transcript.
         self._messages.append({"role": "assistant", "content": assistant_blocks})
         persisted_blocks = [
             b
