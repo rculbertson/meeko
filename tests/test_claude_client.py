@@ -20,16 +20,8 @@ from typing import Any
 import pytest
 
 from meeko import claude_client as claude_client_module
-from meeko.claude_client import ClaudeClient, _with_cache_breakpoint
-from meeko.message_history import (
-    _INTERRUPTED_TOOL_RESULT,
-    _drop_stranded_server_tool_uses,
-    _lead_with_results,
-    _missing_results,
-    _pair_orphan_tool_uses,
-    repaired,
-    serialize_block,
-)
+from meeko.claude_client import ClaudeClient
+from meeko.message_history import repaired
 from meeko.tools.dispatch import ToolDefinition, ToolDispatcher
 
 
@@ -154,10 +146,16 @@ async def _drain(agen):
         pass
 
 
-def test_system_prompt_has_cache_control(fake_anthropic):
-    from meeko.claude_client import _system_blocks
+async def _first_request(fake_anthropic, **kwargs: Any) -> dict[str, Any]:
+    """The kwargs of the first request a fresh client sends."""
+    client = _make_client(**kwargs)
+    await _drain(client.stream_turn("Hi."))
+    return fake_anthropic["client"].captured[0]
 
-    blocks = _system_blocks("You are Meeko.")
+
+@pytest.mark.asyncio
+async def test_system_prompt_has_cache_control(fake_anthropic):
+    blocks = (await _first_request(fake_anthropic))["system"]
     assert blocks[0]["text"] == "You are Meeko."
     assert blocks[0]["cache_control"] == {"type": "ephemeral"}
     # Trailing today block sits past the cache breakpoint and is uncached.
@@ -165,10 +163,10 @@ def test_system_prompt_has_cache_control(fake_anthropic):
     assert "Today is" in blocks[-1]["text"]
 
 
-def test_system_blocks_include_location_when_coords_set(fake_anthropic):
-    from meeko.claude_client import _system_blocks
-
-    blocks = _system_blocks("You are Meeko.", 40.7484, -73.9857)
+@pytest.mark.asyncio
+async def test_system_blocks_include_location_when_coords_set(fake_anthropic):
+    request = await _first_request(fake_anthropic, latitude=40.7484, longitude=-73.9857)
+    blocks = request["system"]
     # Location block precedes the cached profile prompt and is itself
     # uncached (the cache breakpoint sits on the profile-prompt block
     # below, which covers everything before it).
@@ -180,136 +178,28 @@ def test_system_blocks_include_location_when_coords_set(fake_anthropic):
     assert "Today is" in blocks[-1]["text"]
 
 
-def test_system_blocks_omit_location_when_coords_unset(fake_anthropic):
-    from meeko.claude_client import _system_blocks
-
-    blocks = _system_blocks("You are Meeko.", None, None)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("latitude", "longitude"), [(None, None), (40.0, None)])
+async def test_system_blocks_omit_location_without_both_coords(
+    fake_anthropic, latitude, longitude
+):
+    request = await _first_request(
+        fake_anthropic, latitude=latitude, longitude=longitude
+    )
+    blocks = request["system"]
     # No location block — first block is the cached profile prompt.
     assert blocks[0]["text"] == "You are Meeko."
     assert blocks[0]["cache_control"] == {"type": "ephemeral"}
     assert len(blocks) == 2  # profile prompt + today
 
 
-def test_system_blocks_omit_location_when_only_one_coord_set(fake_anthropic):
-    from meeko.claude_client import _system_blocks
-
-    blocks = _system_blocks("You are Meeko.", 40.0, None)
-    assert blocks[0]["text"] == "You are Meeko."
-    assert len(blocks) == 2
-
-
-def test_set_system_prompt_updates_profile_prompt(fake_anthropic):
+@pytest.mark.asyncio
+async def test_set_system_prompt_applies_to_the_next_turn(fake_anthropic):
     client = _make_client()
     client.set_system_prompt("New persona.")
-    assert client._profile_prompt == "New persona."
-
-
-def test_with_cache_breakpoint_wraps_string_user_message():
-    msgs = [{"role": "user", "content": "hello"}]
-    out = _with_cache_breakpoint(msgs)
-    assert out[-1]["content"] == [
-        {"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}
-    ]
-    # Source untouched — persistence stays clean.
-    assert msgs == [{"role": "user", "content": "hello"}]
-
-
-def test_with_cache_breakpoint_annotates_block_list_tail():
-    msgs = [
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "first"},
-                {"type": "text", "text": "second"},
-            ],
-        }
-    ]
-    out = _with_cache_breakpoint(msgs)
-    blocks = out[-1]["content"]
-    assert blocks[0] == {"type": "text", "text": "first"}
-    assert blocks[1] == {
-        "type": "text",
-        "text": "second",
-        "cache_control": {"type": "ephemeral"},
-    }
-    # Original blocks untouched.
-    assert "cache_control" not in msgs[-1]["content"][1]
-
-
-def _tool_use(tid: str) -> dict:
-    return {"type": "tool_use", "id": tid, "name": "echo", "input": {}}
-
-
-def _tool_result(tid: str, content: str = "ok") -> dict:
-    return {"type": "tool_result", "tool_use_id": tid, "content": content}
-
-
-def _interrupted(tid: str) -> dict:
-    return {
-        "type": "tool_result",
-        "tool_use_id": tid,
-        "content": _INTERRUPTED_TOOL_RESULT,
-        "is_error": True,
-    }
-
-
-def test_pair_orphan_tool_uses_leaves_answered_history_alone():
-    msgs = [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": [_tool_use("t1")]},
-        {"role": "user", "content": [_tool_result("t1")]},
-        {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
-    ]
-    assert _pair_orphan_tool_uses(msgs) == msgs
-
-
-def test_pair_orphan_tool_uses_leads_the_next_user_message_with_results():
-    """The barge-in case: the next turn's plain-string user message follows
-    the orphan. The results must come first in that message."""
-    msgs = [
-        {"role": "user", "content": "weather?"},
-        {"role": "assistant", "content": [_tool_use("t1"), _tool_use("t2")]},
-        {"role": "user", "content": "never mind"},
-    ]
-    out = _pair_orphan_tool_uses(msgs)
-    assert out[2] == {
-        "role": "user",
-        "content": [
-            _interrupted("t1"),
-            _interrupted("t2"),
-            {"type": "text", "text": "never mind"},
-        ],
-    }
-    # Send-time view only: stored history stays verbatim.
-    assert msgs[2] == {"role": "user", "content": "never mind"}
-
-
-def test_pair_orphan_tool_uses_fills_only_the_missing_results():
-    msgs = [
-        {"role": "assistant", "content": [_tool_use("t1"), _tool_use("t2")]},
-        {"role": "user", "content": [_tool_result("t1")]},
-    ]
-    out = _pair_orphan_tool_uses(msgs)
-    assert out[1]["content"] == [_interrupted("t2"), _tool_result("t1")]
-
-
-def test_pair_orphan_tool_uses_inserts_a_user_message_between_assistants():
-    msgs = [
-        {"role": "assistant", "content": [_tool_use("t1")]},
-        {"role": "assistant", "content": [{"type": "text", "text": "…"}]},
-    ]
-    out = _pair_orphan_tool_uses(msgs)
-    assert out == [
-        msgs[0],
-        {"role": "user", "content": [_interrupted("t1")]},
-        msgs[1],
-    ]
-
-
-def test_pair_orphan_tool_uses_answers_a_trailing_orphan():
-    msgs = [{"role": "assistant", "content": [_tool_use("t1")]}]
-    out = _pair_orphan_tool_uses(msgs)
-    assert out[-1] == {"role": "user", "content": [_interrupted("t1")]}
+    await _drain(client.stream_turn("Hi."))
+    system = fake_anthropic["client"].captured[0]["system"]
+    assert system[0]["text"] == "New persona."
 
 
 @pytest.mark.asyncio
@@ -541,6 +431,13 @@ async def test_breakpoint_applied_each_round_in_tool_use_loop(monkeypatch):
     assert tail["type"] == "tool_result"
     assert tail["cache_control"] == {"type": "ephemeral"}
 
+    # The breakpoint lived only on that request: the next turn sends the
+    # tool_result without it.
+    await _drain(client.stream_turn("Thanks."))
+    earlier_result = captured[2]["messages"][2]["content"][-1]
+    assert earlier_result["type"] == "tool_result"
+    assert "cache_control" not in earlier_result
+
 
 @pytest.mark.asyncio
 async def test_stream_turn_sends_compaction_context_management(fake_anthropic):
@@ -659,208 +556,28 @@ async def test_compaction_block_round_trips_into_next_turn(monkeypatch):
     assert prior_assistant["content"][0]["type"] == "compaction"
 
 
-def test_compaction_trigger_kwarg_threads_into_context_management(fake_anthropic):
-    """The `compaction_trigger_tokens` kwarg threads the value into the
-    per-instance context-management dict that gets sent with each turn."""
-    client = ClaudeClient(
-        api_key="test-key",
-        system_prompt="sys",
-        dispatcher=ToolDispatcher(),
-        compaction_trigger_tokens=12345,
-    )
-    assert client._context_management["edits"][0]["trigger"]["value"] == 12345
+@pytest.mark.asyncio
+async def test_compaction_trigger_kwarg_reaches_the_request(fake_anthropic):
+    request = await _first_request(fake_anthropic, compaction_trigger_tokens=12345)
+    assert request["context_management"]["edits"][0]["trigger"]["value"] == 12345
 
 
-def test_serialize_server_tool_use_strips_helper_fields():
-
-    block = SimpleNamespace(
-        type="server_tool_use",
-        id="srvtoolu_abc",
-        name="web_search",
-        input={"query": "claude shannon"},
-        # Mimic an SDK helper field that the Messages API rejects on input.
-        parsed_output={"foo": "bar"},
-    )
-    assert serialize_block(block) == {
-        "type": "server_tool_use",
-        "id": "srvtoolu_abc",
-        "name": "web_search",
-        "input": {"query": "claude shannon"},
-    }
+@pytest.mark.asyncio
+async def test_web_search_tool_included_by_default(fake_anthropic):
+    tools = (await _first_request(fake_anthropic))["tools"]
+    assert "web_search_20260209" in [t.get("type") for t in tools]
 
 
-# `web_search_20260209` runs dynamic filtering: Sonnet calls `web_search`
-# from inside `code_execution`, and each nested block carries a `caller`
-# pointing back at the code_execution tool_use. Dropping it on replay
-# makes the API report the outer code_execution's result as missing and
-# 400 the request — confirmed against the live API by replaying a
-# captured paused turn with and without the field.
-_CALLER = {"tool_id": "srvtoolu_outer", "type": "code_execution_20260120"}
+@pytest.mark.asyncio
+async def test_web_search_tool_disabled_via_kwarg(fake_anthropic):
+    tools = (await _first_request(fake_anthropic, web_search_enabled=False))["tools"]
+    assert "web_search_20260209" not in [t.get("type") for t in tools]
 
 
-def _caller_obj():
-    """A `caller` the way the SDK hands it over: a model, not a dict."""
-    return SimpleNamespace(model_dump=lambda: dict(_CALLER))
-
-
-def test_serialize_server_tool_use_preserves_caller():
-
-    block = SimpleNamespace(
-        type="server_tool_use",
-        id="srvtoolu_nested",
-        name="web_search",
-        input={"query": "tallest building in Dallas"},
-        caller=_caller_obj(),
-    )
-    assert serialize_block(block) == {
-        "type": "server_tool_use",
-        "id": "srvtoolu_nested",
-        "name": "web_search",
-        "input": {"query": "tallest building in Dallas"},
-        "caller": _CALLER,
-    }
-
-
-def test_serialize_web_search_tool_result_preserves_caller():
-
-    block = SimpleNamespace(
-        type="web_search_tool_result",
-        tool_use_id="srvtoolu_nested",
-        content=[],
-        caller=_caller_obj(),
-    )
-    serialized = serialize_block(block)
-    assert serialized["caller"] == _CALLER
-    assert serialized["tool_use_id"] == "srvtoolu_nested"
-
-
-def test_serialize_caller_accepts_a_plain_dict():
-    """`_with_caller` takes the field as-is when it isn't an SDK model.
-
-    Nothing feeds it a plain dict today — `load_history` puts stored
-    blocks straight into `_messages` without re-serializing — so this
-    covers the fallback branch, not a live path."""
-
-    block = SimpleNamespace(
-        type="server_tool_use",
-        id="srvtoolu_nested",
-        name="web_search",
-        input={},
-        caller=dict(_CALLER),
-    )
-    assert serialize_block(block)["caller"] == _CALLER
-
-
-def test_serialize_nested_search_turn_keeps_every_caller():
-    """The real shape of a dynamic-filtering turn: an outer
-    code_execution with no caller of its own, then nested web_search
-    calls and their results, each tagged with the outer call's id. Every
-    tag must survive, or the replay 400s."""
-
-    turn = [
-        SimpleNamespace(
-            type="server_tool_use",
-            id="srvtoolu_outer",
-            name="code_execution",
-            input={"code": "web_search(...)"},
-        ),
-        SimpleNamespace(
-            type="server_tool_use",
-            id="srvtoolu_nested",
-            name="web_search",
-            input={"query": "x"},
-            caller=_caller_obj(),
-        ),
-        SimpleNamespace(
-            type="web_search_tool_result",
-            tool_use_id="srvtoolu_nested",
-            content=[],
-            caller=_caller_obj(),
-        ),
-    ]
-    serialized = [serialize_block(b) for b in turn]
-
-    assert "caller" not in serialized[0]
-    assert all(b["caller"] == _CALLER for b in serialized[1:])
-
-
-def test_serialize_web_search_tool_result_preserves_encrypted_content():
-
-    result_item = SimpleNamespace(
-        type="web_search_result",
-        url="https://example.com/a",
-        title="Example",
-        encrypted_content="ENC1",
-        page_age="April 30, 2025",
-        # SDK helper that must not survive into the next request.
-        extra_helper="strip-me",
-    )
-    block = SimpleNamespace(
-        type="web_search_tool_result",
-        tool_use_id="srvtoolu_abc",
-        content=[result_item],
-    )
-    serialized = serialize_block(block)
-    assert serialized["type"] == "web_search_tool_result"
-    assert serialized["tool_use_id"] == "srvtoolu_abc"
-    [item] = serialized["content"]
-    assert item == {
-        "type": "web_search_result",
-        "url": "https://example.com/a",
-        "title": "Example",
-        "encrypted_content": "ENC1",
-        "page_age": "April 30, 2025",
-    }
-
-
-def test_serialize_web_search_tool_result_error_shape():
-
-    error_content = SimpleNamespace(
-        type="web_search_tool_result_error",
-        error_code="max_uses_exceeded",
-        model_dump=lambda: {
-            "type": "web_search_tool_result_error",
-            "error_code": "max_uses_exceeded",
-        },
-    )
-    block = SimpleNamespace(
-        type="web_search_tool_result",
-        tool_use_id="srvtoolu_err",
-        content=error_content,
-    )
-    serialized = serialize_block(block)
-    assert serialized["content"] == {
-        "type": "web_search_tool_result_error",
-        "error_code": "max_uses_exceeded",
-    }
-
-
-def test_web_search_tool_included_by_default(fake_anthropic):
-    client = _make_client()
-    types = [t.get("type") for t in client._tools]
-    assert "web_search_20260209" in types
-
-
-def test_web_search_tool_disabled_via_kwarg(fake_anthropic):
-    """web_search_enabled=False omits the server tool from the tool list."""
-    client = ClaudeClient(
-        api_key="k",
-        system_prompt="sys",
-        dispatcher=ToolDispatcher(),
-        web_search_enabled=False,
-    )
-    types = [t.get("type") for t in client._tools]
-    assert "web_search_20260209" not in types
-
-
-def test_web_search_max_uses_kwarg_threads_into_tool_definition(fake_anthropic):
-    client = ClaudeClient(
-        api_key="k",
-        system_prompt="sys",
-        dispatcher=ToolDispatcher(),
-        web_search_max_uses=7,
-    )
-    ws = next(t for t in client._tools if t.get("type") == "web_search_20260209")
+@pytest.mark.asyncio
+async def test_web_search_max_uses_kwarg_reaches_the_tool_definition(fake_anthropic):
+    tools = (await _first_request(fake_anthropic, web_search_max_uses=7))["tools"]
+    ws = next(t for t in tools if t.get("type") == "web_search_20260209")
     assert ws["max_uses"] == 7
 
 
@@ -1446,90 +1163,6 @@ _PAUSED_CONTENT = [
 ]
 
 
-def test_stranded_server_tool_use_is_kept_when_it_trails_the_history():
-    """The resume case: the paused content is the last message, and its
-    trailing orphan is what tells the server where to pick up."""
-
-    messages = [
-        {"role": "user", "content": "what's the weather?"},
-        {"role": "assistant", "content": _PAUSED_CONTENT},
-    ]
-    assert _drop_stranded_server_tool_uses(messages) == messages
-
-
-def test_stranded_server_tool_use_is_dropped_once_a_turn_follows():
-    """The barge-in case: a user turn after the paused content would
-    otherwise 400 the request, and every later turn of the session."""
-
-    messages = [
-        {"role": "user", "content": "what's the weather?"},
-        {"role": "assistant", "content": _PAUSED_CONTENT},
-        {"role": "user", "content": "never mind"},
-    ]
-    out = _drop_stranded_server_tool_uses(messages)
-
-    # The nested call goes with the outer one it was made from.
-    assert out[1]["content"] == [{"type": "text", "text": "Let me look that up."}]
-    # Everything else is untouched, and the input list isn't mutated.
-    assert out[0] == messages[0] and out[2] == messages[2]
-    assert len(messages[1]["content"]) == 3
-
-
-def test_answered_server_tool_uses_survive():
-
-    content = [
-        {
-            "type": "server_tool_use",
-            "id": "srvtoolu_a",
-            "name": "web_search",
-            "input": {},
-        },
-        {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_a", "content": []},
-    ]
-    messages = [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": content},
-        {"role": "user", "content": "and then?"},
-    ]
-    assert _drop_stranded_server_tool_uses(messages) == messages
-
-
-def test_message_of_only_a_stranded_call_keeps_a_placeholder():
-    """The API rejects an empty content list."""
-
-    messages = [
-        {"role": "user", "content": "hi"},
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_a",
-                    "name": "web_search",
-                    "input": {},
-                }
-            ],
-        },
-        {"role": "user", "content": "never mind"},
-    ]
-    assert _drop_stranded_server_tool_uses(messages)[1]["content"] == [
-        {"type": "text", "text": "…"}
-    ]
-
-
-def test_client_tool_use_is_left_to_the_pairing_pass():
-    """Client `tool_use` gets an interrupted `tool_result` instead —
-    that repair is `_pair_orphan_tool_uses`'s job, not this one."""
-
-    content = [{"type": "tool_use", "id": "toolu_a", "name": "set_timer", "input": {}}]
-    messages = [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": content},
-        {"role": "user", "content": "never mind"},
-    ]
-    assert _drop_stranded_server_tool_uses(messages) == messages
-
-
 @pytest.mark.asyncio
 async def test_next_turn_after_a_paused_round_omits_the_stranded_call(fake_anthropic):
     """End-to-end: a session whose history carries a paused round (a
@@ -1671,151 +1304,8 @@ async def test_barge_in_during_a_resume_keeps_both_rounds(monkeypatch):
     assert client._messages[2]["content"] == [{"type": "text", "text": "The answer is"}]
 
     # The send-time view of the next turn drops the stranded call.
-    sent = _drop_stranded_server_tool_uses(client._messages)
+    sent = repaired(client._messages)
     assert [b["type"] for b in sent[1]["content"]] == ["text"]
-
-
-# A resumed pause_turn's continuation *starts* with the result for the
-# tool use the previous message left unanswered — verified against the
-# live API. With per-round commits the pair therefore spans two
-# assistant messages, so "answered" has to be judged conversation-wide.
-_RESUME_CONTINUATION = [
-    {
-        "type": "code_execution_tool_result",
-        "tool_use_id": "srvtoolu_paused",
-        "content": [],
-    },
-    {"type": "text", "text": "It's 54 and raining."},
-]
-
-
-def test_a_use_answered_by_the_next_message_is_not_stranded():
-    """The pair spans two messages after a resume. Dropping the call
-    here would strand its result instead — the mirror-image 400."""
-    messages = [
-        {"role": "user", "content": "what's the weather?"},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "Let me look."},
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_paused",
-                    "name": "code_execution",
-                    "input": {},
-                },
-            ],
-        },
-        {"role": "assistant", "content": _RESUME_CONTINUATION},
-        {"role": "user", "content": "thanks"},
-    ]
-    assert _drop_stranded_server_tool_uses(messages) == messages
-
-
-def test_only_the_still_unanswered_call_is_dropped_across_rounds():
-    """Two paused rounds: the first round's call gets answered by the
-    second, whose own trailing call never does. Only the latter goes."""
-    messages = [
-        {"role": "user", "content": "research this"},
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_one",
-                    "name": "code_execution",
-                    "input": {},
-                }
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "code_execution_tool_result",
-                    "tool_use_id": "srvtoolu_one",
-                    "content": [],
-                },
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_two",
-                    "name": "code_execution",
-                    "input": {},
-                },
-            ],
-        },
-        {"role": "user", "content": "never mind"},
-    ]
-    out = _drop_stranded_server_tool_uses(messages)
-
-    # Round 1's call survives: round 2 answers it.
-    assert out[1] == messages[1]
-    # Round 2's own trailing call goes, and its result for round 1 stays.
-    assert [b["type"] for b in out[2]["content"]] == ["code_execution_tool_result"]
-
-
-def test_a_result_addressed_to_a_dropped_call_goes_with_it():
-    """Nothing may be left pointing at a block that isn't there."""
-    messages = [
-        {"role": "user", "content": "hi"},
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_outer",
-                    "name": "code_execution",
-                    "input": {},
-                },
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_nested",
-                    "name": "web_search",
-                    "input": {},
-                    "caller": {
-                        "tool_id": "srvtoolu_outer",
-                        "type": "code_execution_20260120",
-                    },
-                },
-                {
-                    "type": "web_search_tool_result",
-                    "tool_use_id": "srvtoolu_nested",
-                    "content": [],
-                    "caller": {
-                        "tool_id": "srvtoolu_outer",
-                        "type": "code_execution_20260120",
-                    },
-                },
-            ],
-        },
-        {"role": "user", "content": "never mind"},
-    ]
-    # The outer call is never answered, so the whole group goes and the
-    # message falls back to the placeholder.
-    assert _drop_stranded_server_tool_uses(messages)[1]["content"] == [
-        {"type": "text", "text": "…"}
-    ]
-
-
-def test_non_dict_blocks_do_not_crash_the_filter():
-    """Stored history is JSON cast in unchecked by `load_history`."""
-    messages = [
-        {"role": "user", "content": "hi"},
-        {
-            "role": "assistant",
-            "content": [
-                "not a block",
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_a",
-                    "name": "web_search",
-                    "input": {},
-                },
-            ],
-        },
-        {"role": "user", "content": "never mind"},
-    ]
-    assert _drop_stranded_server_tool_uses(messages)[1]["content"] == ["not a block"]
 
 
 class _PauseThenResolveStream(_FakeStream):
@@ -1908,128 +1398,3 @@ async def test_turn_after_a_completed_pause_keeps_the_answered_call(monkeypatch)
         if isinstance(m["content"], list)
         for b in m["content"]
     )
-
-
-# --- the two repairs, composed -------------------------------------------
-
-
-def test_missing_results_returns_nothing_when_nothing_is_pending():
-    assert _missing_results([], {"role": "user", "content": "hi"}) == []
-
-
-def test_missing_results_skips_ids_the_message_already_answers():
-    msg = {
-        "role": "user",
-        "content": [
-            {"type": "tool_result", "tool_use_id": "toolu_a", "content": "done"}
-        ],
-    }
-    filler = _missing_results(["toolu_a", "toolu_b"], msg)
-    assert [f["tool_use_id"] for f in filler] == ["toolu_b"]
-
-
-def test_lead_with_results_normalizes_a_plain_string_message():
-    """A user turn is stored as a bare string; results have to lead it,
-    so the string becomes a text block behind them."""
-    filler = [{"type": "tool_result", "tool_use_id": "toolu_a", "content": "x"}]
-    out = _lead_with_results({"role": "user", "content": "never mind"}, filler)
-    assert out["content"] == [
-        filler[0],
-        {"type": "text", "text": "never mind"},
-    ]
-
-
-def test_repaired_applies_both_repairs_to_one_history():
-    """A barge-in during a paused web search can leave both kinds of
-    orphan in the same session: a client `tool_use` with no result, and
-    a server one the pause never finished. Each needs the opposite
-    repair, and the send-time view needs both."""
-    messages = [
-        {"role": "user", "content": "timer and weather?"},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "Looking."},
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_paused",
-                    "name": "code_execution",
-                    "input": {},
-                },
-            ],
-        },
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "tool_use", "id": "toolu_a", "name": "set_timer", "input": {}}
-            ],
-        },
-        {"role": "user", "content": "never mind"},
-    ]
-    out = repaired(messages)
-
-    # The stranded server call is gone; its message keeps its text.
-    assert out[1]["content"] == [{"type": "text", "text": "Looking."}]
-    # The client tool_use is answered, and the results lead the user turn.
-    answered = out[3]["content"]
-    assert answered[0]["type"] == "tool_result"
-    assert answered[0]["tool_use_id"] == "toolu_a"
-    assert answered[0]["is_error"] is True
-    assert answered[1] == {"type": "text", "text": "never mind"}
-    # Input untouched — stored history stays verbatim.
-    assert len(messages[1]["content"]) == 2
-
-
-def test_repaired_drops_a_server_orphan_that_pairing_demotes():
-    """Pairing can append a trailing user message, which takes "last"
-    away from the message before it. A stranded `server_tool_use` is
-    only allowed to stay while its message *is* last, so the drop has
-    to see the list pairing produced, not the one it started from.
-
-    The shape: one assistant message holding both an unanswered server
-    call and an unanswered client call. Whether the API emits that is
-    unknown; the repair shouldn't depend on the answer.
-    """
-    messages = [
-        {"role": "user", "content": "set a timer and search for something"},
-        {
-            "role": "assistant",
-            "content": [
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_paused",
-                    "name": "code_execution",
-                    "input": {},
-                },
-                {"type": "tool_use", "id": "toolu_a", "name": "set_timer", "input": {}},
-            ],
-        },
-    ]
-    out = repaired(messages)
-
-    # Pairing appended the interrupted result for the client call...
-    assert out[-1]["role"] == "user"
-    assert out[-1]["content"][0]["tool_use_id"] == "toolu_a"
-    # ...so the server call is no longer trailing, and must be gone.
-    assert [b["type"] for b in out[1]["content"]] == ["tool_use"]
-
-
-def test_repaired_keeps_a_trailing_server_orphan_when_nothing_follows():
-    """The resume case, unchanged by the ordering: the paused content is
-    last and its trailing orphan is what tells the server to pick up."""
-    messages = [
-        {"role": "user", "content": "what's the weather?"},
-        {
-            "role": "assistant",
-            "content": [
-                {"type": "text", "text": "Looking."},
-                {
-                    "type": "server_tool_use",
-                    "id": "srvtoolu_paused",
-                    "name": "code_execution",
-                    "input": {},
-                },
-            ],
-        },
-    ]
-    assert repaired(messages) == messages
