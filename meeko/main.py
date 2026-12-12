@@ -90,12 +90,8 @@ def setup_logging(log_level: str = "INFO", log_target: str | None = None) -> Non
     logger.addHandler(handler)
     logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
 
-    # Route asyncio's own warnings through the same handler so they get
-    # Meeko's timestamp format and land in the rotating log file when
-    # MEEKO_LOG_TARGET=file. Covers slow-callback warnings (when run
-    # with PYTHONASYNCIODEBUG=1) plus the always-on ones like
-    # "task was destroyed but it is pending" and "coroutine was never
-    # awaited" — useful signal that would otherwise hit stderr only.
+    # asyncio's warnings ("task was destroyed but it is pending",
+    # slow callbacks under PYTHONASYNCIODEBUG=1) go to the same handler.
     asyncio_logger = logging.getLogger("asyncio")
     asyncio_logger.addHandler(handler)
     asyncio_logger.setLevel(logging.WARNING)
@@ -190,10 +186,8 @@ async def _init_session_state(
         stored_profile = resumed_row["profile_name"]
         profile = profiles.get(stored_profile)
         if profile is None:
-            # The session's profile was renamed or removed from the config
-            # since it was recorded. Resume the transcript under the default
-            # profile rather than refusing to start. (ProfileManager.rebind_profile
-            # handles the same case mid-session by keeping the active profile.)
+            # The profile was renamed or removed since the session was
+            # recorded; resume under the default rather than refuse to start.
             profile = profiles[default_profile_name]
             logger.warning(
                 "Resumed session references unknown profile %r; using default "
@@ -239,18 +233,14 @@ def _build_dispatcher(
         before = profile_manager.active_profile.name
         result = await profile_handle(fn_name, args, manager=profile_manager)
         after = profile_manager.active_profile.name
-        # Record a real switch on the live session row so resume and
-        # load_session restore this profile, not the one the session
-        # started in. No row yet means lazy creation hasn't fired; it will
-        # create the row under the now-active profile.
+        # Record the switch so resume and load_session restore this
+        # profile. With no row yet, lazy creation will use it anyway.
         session_id = get_session_id()
         if after != before and session_id is not None:
             try:
                 await store.set_session_profile(session_id, after)
             except Exception:
-                # The in-memory switch already happened and the user will
-                # hear it confirmed, so don't fail the tool call. The cost
-                # is only that a later resume restores the prior profile.
+                # The switch itself succeeded; only a later resume is affected.
                 logger.warning(
                     "Failed to record profile switch on session %s",
                     session_id[:8],
@@ -299,8 +289,6 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
     config = load_config(config_path)
     setup_logging(log_level=config.log_level, log_target=config.log_target)
     if config_created:
-        # Logged after setup_logging so it reaches the configured handler
-        # (stderr or the rotating file) rather than being suppressed.
         logger.info("No config found; wrote default config to %s", config_path)
 
     if list_sessions:
@@ -329,9 +317,8 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
         units=config.weather_units,
     )
 
-    # Lazy session creation: the row is INSERTed on the first persisted
-    # turn so killing the process before any conversation doesn't litter
-    # the DB with empty, forever-untitled sessions.
+    # The row is created on the first persisted turn, so a run with no
+    # conversation leaves no empty session behind.
     async def create_session_for_active_profile() -> str:
         sid = await store.create_session(profile_manager.active_profile.name)
         logger.info(
@@ -368,8 +355,6 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
         claude.load_history(history)
     profile_manager.set_claude_client(claude)
 
-    # Separate Anthropic client for background summarization — sidesteps
-    # any concern about concurrent use with the live conversation client.
     summaries = SummaryScheduler(
         store=store,
         client=anthropic.AsyncAnthropic(api_key=anthropic_key),
@@ -406,22 +391,12 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
     profile_manager.set_speaker(speaker)
     timer_manager.set_speak_callback(speaker.speak)
 
-    # Queue of user-turn transcripts handed from the STT puller to the
-    # turn-driving worker. Decouples the (always-fast) STT recv loop
-    # from the (slow) Claude+TTS path so the websockets recv queue
-    # never backs up while the worker is awaiting TTS — backpressure
-    # there used to fill the queue, park transfer_data, starve pong
-    # frames, and trip the keepalive watchdog with 1011 mid-reply.
-    # Unbounded: payloads are short transcript strings, and a long
-    # backlog would only happen if Claude fell catastrophically behind,
-    # which is a separate problem. Also carries IDLE_TIMEOUT_SENTINEL
-    # from the idle monitor to ask the turn worker to run post-turn session
-    # handling without a Claude round-trip.
+    # User transcripts (and IDLE_TIMEOUT_SENTINEL) from the STT router to
+    # the turn worker. The queue keeps the websocket recv loop from
+    # blocking on a slow turn, which would starve its pongs and drop the
+    # connection mid-reply. Unbounded: entries are short strings.
     turn_queue: asyncio.Queue[str | object] = asyncio.Queue()
 
-    # Owns the post-turn and post-wake silence windows (one task slot).
-    # Cancelled on user activity (StartOfTurn), barge-in, the next turn
-    # dequeuing, and shutdown. See meeko/orchestrator/idle.py.
     idle = IdleController(
         is_listening=lambda: state_manager.state == State.LISTENING,
         profile_manager=profile_manager,
@@ -441,9 +416,6 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
             fire_summary=summaries.fire,
         )
 
-    # Drives Claude + TTS for queued user turns and owns barge-in: its
-    # request_barge_in cancels just the in-flight turn. See
-    # meeko/orchestrator/turn_worker.py.
     turn_worker = TurnWorker(
         turn_queue=turn_queue,
         state_manager=state_manager,
@@ -454,7 +426,6 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
         stop_event=stop_event,
     )
 
-    # Drains the mic queue into the wake detector or the STT session.
     mic_pump = MicPump(
         audio=audio,
         state_manager=state_manager,
@@ -464,8 +435,6 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
         mute_mic_while_speaking=config.mute_mic_while_speaking,
     )
 
-    # Routes STT turn events into state changes and queued user turns.
-    # Constructed here because it needs turn_worker above.
     stt_router = SttEventRouter(
         state_manager=state_manager,
         idle=idle,
@@ -475,11 +444,8 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
     )
 
     async def on_session(stt_session: SttSession) -> None:
-        # The turn worker is intentionally NOT in this group — it lives at
-        # run() scope and outlives individual STT sessions, so an STT
-        # blip mid-reply doesn't cut TTS off mid-sentence and doesn't
-        # lose the in-flight turn. The session-scoped workers are the
-        # ones that legitimately need the live stt_session handle.
+        # The turn worker isn't here: it outlives STT reconnects so a
+        # blip mid-reply doesn't cut off the in-flight turn.
         await run_session_workers(
             mic_pump.run(stt_session),
             stt_router.run(stt_session),
@@ -497,19 +463,13 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
     audio.start_mic()
     logger.info("Mic active.")
 
-    # Long-lived turn worker — survives STT reconnects so a connection
-    # blip mid-reply doesn't truncate TTS or lose the in-flight turn.
     turn_worker_task = asyncio.create_task(turn_worker.run())
     supervisor_task = asyncio.create_task(supervisor.run())
 
     try:
-        # Wait on the worker too. Outside shutdown it never finishes, so if it
-        # finishes first it died, and Meeko would otherwise keep listening
-        # while never answering. Raise so the process exits non-zero and
-        # systemd (Restart=on-failure) brings it back. It can return once
-        # stop_event is set (it checks between turns, e.g. when the mic-queue
-        # overflow shutdown lands mid-turn), which is not a death: wait for
-        # the supervisor as usual.
+        # The worker finishing before shutdown means it died; exit non-zero
+        # so systemd restarts Meeko instead of listening without answering.
+        # It may also return once stop_event is set, which is a clean stop.
         await asyncio.wait(
             {supervisor_task, turn_worker_task}, return_when=asyncio.FIRST_COMPLETED
         )
@@ -518,18 +478,12 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
             and not supervisor_task.done()
             and not stop_event.is_set()
         ):
-            # A worker that ended cancelled (a CancelledError leaking out of
-            # a turn, not a barge-in) has no exception to chain, and calling
-            # .exception() on it would raise CancelledError, which the except
-            # below swallows: a clean exit that systemd won't restart. A real
-            # shutdown never gets here: it cancels run() itself, so the wait
-            # above raises first.
+            # .exception() on a cancelled task raises CancelledError, which
+            # the except below would swallow into a clean exit.
             cause = (
                 None if turn_worker_task.cancelled() else turn_worker_task.exception()
             )
-            # Log it too: the raise alone only reaches stderr at exit, so
-            # with log_target = "file" meeko.log would show a restart with
-            # no reason.
+            # Logged too: the raise only reaches stderr, not meeko.log.
             logger.error(
                 "Turn worker stopped unexpectedly; exiting so systemd restarts Meeko",
                 exc_info=cause,

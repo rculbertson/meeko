@@ -77,10 +77,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
 """
 
 
-# Display placeholder for a session with no title. Titles are written by
-# end-of-session summarization, so a session that's still active, or whose
-# summary failed, has NULL. One constant so the CLI and the voice tools
-# can't drift apart again (they had "(no title)" and "(untitled)").
+# Display placeholder, shared by the CLI and the voice tools, for a session
+# whose summary hasn't been written (still active, or summarization failed).
 UNTITLED = "(untitled)"
 
 
