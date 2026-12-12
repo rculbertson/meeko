@@ -11,8 +11,8 @@ as its own sub-task so a barge-in can cancel just that turn and leave the
 worker running; a shutdown cancel of the worker itself must still
 propagate. Both arrive in the worker as the same `CancelledError`, and the
 only thing that tells them apart is the flag `request_barge_in()` sets
-before cancelling. The two share that flag and the sub-task handle, which
-is why they live on one object.
+before cancelling. `stop_event` can't, because asyncio shutdown cancels
+the worker before `run()`'s `finally` in meeko/main.py sets it.
 """
 
 import asyncio
@@ -55,33 +55,16 @@ class TurnWorker:
         self._start_turn = start_turn
         self._apply_session_change = apply_session_change
         self._stop_event = stop_event
-        # Set in run() while a Claude+TTS turn is running so
-        # request_barge_in() can cancel just that turn without tearing down
-        # the long-lived worker.
         self._current_speak_task: asyncio.Task | None = None
-        # Set by request_barge_in() so run() can tell the difference
-        # between a real barge-in (continue worker) and a shutdown cancel
-        # (re-raise). Checking stop_event isn't reliable because asyncio
-        # shutdown cancels the worker task directly, before meeko.main
-        # run()'s finally has a chance to set stop_event.
+        # Tells a barge-in cancel from a shutdown cancel; see module docstring.
         self._barge_in_requested = False
 
     def request_barge_in(self) -> None:
-        """Cancel the in-flight speak task, if any. Called from
-        SttEventRouter when StartOfTurn fires during SPEAKING (the
-        assistant is talking) or PROCESSING (the assistant's reply is
-        still being generated; user has changed their mind)."""
-        # Flip state synchronously so any EndOfTurn arriving before the
-        # cancel propagates through run() isn't dropped as echo
-        # by the router. This must happen even when there's no
-        # current speak task (e.g. a timer's expiry announcement is playing
-        # via speaker.speak() — that path enters SPEAKING but is not
-        # cancellable from here): the announcement keeps playing, but the
-        # user's interruption is at least captured into turn_queue
-        # instead of silently dropped. run() and speak_stream's
-        # exit_speaking will re-assert LISTENING when they unwind; the
-        # brief PROCESSING window in between is harmless (PROCESSING-
-        # state EndOfTurns are queued normally).
+        """Cancel the in-flight speak task, if any. Called when the user
+        starts talking during SPEAKING or PROCESSING."""
+        # Set LISTENING now, even with no task to cancel (a timer
+        # announcement isn't cancellable from here), so the router queues
+        # the user's next EndOfTurn instead of dropping it as echo.
         self._idle.cancel()
         self._state.set(State.LISTENING)
         if self._current_speak_task is not None and not self._current_speak_task.done():
@@ -95,32 +78,20 @@ class TurnWorker:
             item = await self._turn_queue.get()
             self._idle.cancel()
             if item is IDLE_TIMEOUT_SENTINEL:
-                # Idle window expired without user activity; IdleController
-                # already set session_manager.request_end(). Run the
-                # post-turn block to finalize and (with wake word) return
-                # to IDLE. No Claude/TTS round-trip on this path, so we
-                # do not start a fresh idle window after.
+                # IdleController already requested the session end; no
+                # Claude turn, so no new idle window either.
                 new_state = await self._apply_session_change()
                 self._state.set(new_state)
                 continue
             text = item
             assert isinstance(text, str)
-            # Conversation content: debug only (see setup_logging).
             logger.debug("[user] %s", text)
             self._state.set(State.PROCESSING)
             t_turn = time.perf_counter()
-            # Run the turn as a sub-task so request_barge_in() can
-            # cancel just this turn without tearing down the worker.
             self._current_speak_task = asyncio.create_task(self._start_turn(text))
             try:
                 await self._current_speak_task
             except asyncio.CancelledError:
-                # speak_stream's finally already flushed TTS subtasks
-                # and exit_speaking() restored state. Distinguish a real
-                # barge-in (continue worker) from a shutdown cancel
-                # (re-raise) by the explicit flag — stop_event is racy
-                # because asyncio's shutdown cancels the worker task
-                # before meeko.main run()'s finally has set it.
                 self._state.set(State.LISTENING)
                 self._current_speak_task = None
                 if not self._barge_in_requested:
@@ -130,11 +101,9 @@ class TurnWorker:
                 continue
             except Exception:
                 logger.exception("Claude turn failed")
-                # Set state first so the worker applies LISTENING before
-                # the error animation, and the post-flash restore picks
-                # up LISTENING as _current_state. Reversing the order
-                # makes _sleep_or_interrupt see the queued state action
-                # and abort the breath immediately.
+                # State before the error flash: the reverse order makes
+                # the LED worker see a queued state change and cut the
+                # flash short.
                 self._state.set(State.LISTENING)
                 self._leds.error()
                 self._current_speak_task = None
@@ -144,14 +113,9 @@ class TurnWorker:
                 "[timing] turn_total_eot_to_speak_done=%dms",
                 int((time.perf_counter() - t_turn) * 1000),
             )
-            # Not caught, here or on the sentinel path above: a failure here
-            # takes a bug or a failing local database, both rare. It ends the
-            # worker, and run() in meeko/main.py then exits non-zero so
-            # systemd restarts Meeko with clean state.
+            # Not caught: a failure here ends the worker, and run() exits
+            # non-zero so systemd restarts Meeko with clean state.
             new_state = await self._apply_session_change()
-            # Start the post-turn idle window. Only when state is
-            # LISTENING — IDLE means the session already ended and the
-            # next interaction needs the wake word.
             if new_state == State.LISTENING:
                 self._idle.start_post_turn()
             self._state.set(new_state)
