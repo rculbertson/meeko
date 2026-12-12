@@ -32,9 +32,9 @@ from meeko.claude_client import (
     DEFAULT_COMPACTION_TRIGGER_TOKENS,
     MODEL,
     _context_management,
-    _serialize_block,
     _web_search_tool,
 )
+from meeko.message_history import serialize_block
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -142,7 +142,7 @@ async def test_split_web_search_turn_is_accepted():
         [{"role": "user", "content": query}],
         tools=tools,
     )
-    blocks = [_serialize_block(b) for b in first.content]
+    blocks = [serialize_block(b) for b in first.content]
     split = _group_boundary(blocks)
     if split is None:
         types = [b.get("type") for b in blocks]
@@ -168,7 +168,7 @@ async def test_nested_web_search_turn_replays_on_the_next_turn():
 
     A web-search turn whose searches ran inside `code_execution`
     (dynamic filtering) must replay on the following turn. Before the
-    fix, `_serialize_block` dropped each nested block's `caller`, and
+    fix, `serialize_block` dropped each nested block's `caller`, and
     the API answered the *next* turn with
 
         `code_execution` tool use with id ... was found without a

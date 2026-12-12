@@ -20,15 +20,15 @@ from typing import Any
 import pytest
 
 from meeko import claude_client as claude_client_module
-from meeko.claude_client import (
+from meeko.claude_client import ClaudeClient, _with_cache_breakpoint
+from meeko.message_history import (
     _INTERRUPTED_TOOL_RESULT,
-    ClaudeClient,
     _drop_stranded_server_tool_uses,
     _lead_with_results,
     _missing_results,
     _pair_orphan_tool_uses,
-    _repaired,
-    _with_cache_breakpoint,
+    repaired,
+    serialize_block,
 )
 from meeko.tools.dispatch import ToolDefinition, ToolDispatcher
 
@@ -672,7 +672,6 @@ def test_compaction_trigger_kwarg_threads_into_context_management(fake_anthropic
 
 
 def test_serialize_server_tool_use_strips_helper_fields():
-    from meeko.claude_client import _serialize_block
 
     block = SimpleNamespace(
         type="server_tool_use",
@@ -682,7 +681,7 @@ def test_serialize_server_tool_use_strips_helper_fields():
         # Mimic an SDK helper field that the Messages API rejects on input.
         parsed_output={"foo": "bar"},
     )
-    assert _serialize_block(block) == {
+    assert serialize_block(block) == {
         "type": "server_tool_use",
         "id": "srvtoolu_abc",
         "name": "web_search",
@@ -705,7 +704,6 @@ def _caller_obj():
 
 
 def test_serialize_server_tool_use_preserves_caller():
-    from meeko.claude_client import _serialize_block
 
     block = SimpleNamespace(
         type="server_tool_use",
@@ -714,7 +712,7 @@ def test_serialize_server_tool_use_preserves_caller():
         input={"query": "tallest building in Dallas"},
         caller=_caller_obj(),
     )
-    assert _serialize_block(block) == {
+    assert serialize_block(block) == {
         "type": "server_tool_use",
         "id": "srvtoolu_nested",
         "name": "web_search",
@@ -724,7 +722,6 @@ def test_serialize_server_tool_use_preserves_caller():
 
 
 def test_serialize_web_search_tool_result_preserves_caller():
-    from meeko.claude_client import _serialize_block
 
     block = SimpleNamespace(
         type="web_search_tool_result",
@@ -732,7 +729,7 @@ def test_serialize_web_search_tool_result_preserves_caller():
         content=[],
         caller=_caller_obj(),
     )
-    serialized = _serialize_block(block)
+    serialized = serialize_block(block)
     assert serialized["caller"] == _CALLER
     assert serialized["tool_use_id"] == "srvtoolu_nested"
 
@@ -743,7 +740,6 @@ def test_serialize_caller_accepts_a_plain_dict():
     Nothing feeds it a plain dict today — `load_history` puts stored
     blocks straight into `_messages` without re-serializing — so this
     covers the fallback branch, not a live path."""
-    from meeko.claude_client import _serialize_block
 
     block = SimpleNamespace(
         type="server_tool_use",
@@ -752,7 +748,7 @@ def test_serialize_caller_accepts_a_plain_dict():
         input={},
         caller=dict(_CALLER),
     )
-    assert _serialize_block(block)["caller"] == _CALLER
+    assert serialize_block(block)["caller"] == _CALLER
 
 
 def test_serialize_nested_search_turn_keeps_every_caller():
@@ -760,7 +756,6 @@ def test_serialize_nested_search_turn_keeps_every_caller():
     code_execution with no caller of its own, then nested web_search
     calls and their results, each tagged with the outer call's id. Every
     tag must survive, or the replay 400s."""
-    from meeko.claude_client import _serialize_block
 
     turn = [
         SimpleNamespace(
@@ -783,14 +778,13 @@ def test_serialize_nested_search_turn_keeps_every_caller():
             caller=_caller_obj(),
         ),
     ]
-    serialized = [_serialize_block(b) for b in turn]
+    serialized = [serialize_block(b) for b in turn]
 
     assert "caller" not in serialized[0]
     assert all(b["caller"] == _CALLER for b in serialized[1:])
 
 
 def test_serialize_web_search_tool_result_preserves_encrypted_content():
-    from meeko.claude_client import _serialize_block
 
     result_item = SimpleNamespace(
         type="web_search_result",
@@ -806,7 +800,7 @@ def test_serialize_web_search_tool_result_preserves_encrypted_content():
         tool_use_id="srvtoolu_abc",
         content=[result_item],
     )
-    serialized = _serialize_block(block)
+    serialized = serialize_block(block)
     assert serialized["type"] == "web_search_tool_result"
     assert serialized["tool_use_id"] == "srvtoolu_abc"
     [item] = serialized["content"]
@@ -820,7 +814,6 @@ def test_serialize_web_search_tool_result_preserves_encrypted_content():
 
 
 def test_serialize_web_search_tool_result_error_shape():
-    from meeko.claude_client import _serialize_block
 
     error_content = SimpleNamespace(
         type="web_search_tool_result_error",
@@ -835,7 +828,7 @@ def test_serialize_web_search_tool_result_error_shape():
         tool_use_id="srvtoolu_err",
         content=error_content,
     )
-    serialized = _serialize_block(block)
+    serialized = serialize_block(block)
     assert serialized["content"] == {
         "type": "web_search_tool_result_error",
         "error_code": "max_uses_exceeded",
@@ -1456,7 +1449,6 @@ _PAUSED_CONTENT = [
 def test_stranded_server_tool_use_is_kept_when_it_trails_the_history():
     """The resume case: the paused content is the last message, and its
     trailing orphan is what tells the server where to pick up."""
-    from meeko.claude_client import _drop_stranded_server_tool_uses
 
     messages = [
         {"role": "user", "content": "what's the weather?"},
@@ -1468,7 +1460,6 @@ def test_stranded_server_tool_use_is_kept_when_it_trails_the_history():
 def test_stranded_server_tool_use_is_dropped_once_a_turn_follows():
     """The barge-in case: a user turn after the paused content would
     otherwise 400 the request, and every later turn of the session."""
-    from meeko.claude_client import _drop_stranded_server_tool_uses
 
     messages = [
         {"role": "user", "content": "what's the weather?"},
@@ -1485,7 +1476,6 @@ def test_stranded_server_tool_use_is_dropped_once_a_turn_follows():
 
 
 def test_answered_server_tool_uses_survive():
-    from meeko.claude_client import _drop_stranded_server_tool_uses
 
     content = [
         {
@@ -1506,7 +1496,6 @@ def test_answered_server_tool_uses_survive():
 
 def test_message_of_only_a_stranded_call_keeps_a_placeholder():
     """The API rejects an empty content list."""
-    from meeko.claude_client import _drop_stranded_server_tool_uses
 
     messages = [
         {"role": "user", "content": "hi"},
@@ -1531,7 +1520,6 @@ def test_message_of_only_a_stranded_call_keeps_a_placeholder():
 def test_client_tool_use_is_left_to_the_pairing_pass():
     """Client `tool_use` gets an interrupted `tool_result` instead —
     that repair is `_pair_orphan_tool_uses`'s job, not this one."""
-    from meeko.claude_client import _drop_stranded_server_tool_uses
 
     content = [{"type": "tool_use", "id": "toolu_a", "name": "set_timer", "input": {}}]
     messages = [
@@ -1978,7 +1966,7 @@ def test_repaired_applies_both_repairs_to_one_history():
         },
         {"role": "user", "content": "never mind"},
     ]
-    out = _repaired(messages)
+    out = repaired(messages)
 
     # The stranded server call is gone; its message keeps its text.
     assert out[1]["content"] == [{"type": "text", "text": "Looking."}]
@@ -2017,7 +2005,7 @@ def test_repaired_drops_a_server_orphan_that_pairing_demotes():
             ],
         },
     ]
-    out = _repaired(messages)
+    out = repaired(messages)
 
     # Pairing appended the interrupted result for the client call...
     assert out[-1]["role"] == "user"
@@ -2044,4 +2032,4 @@ def test_repaired_keeps_a_trailing_server_orphan_when_nothing_follows():
             ],
         },
     ]
-    assert _repaired(messages) == messages
+    assert repaired(messages) == messages
