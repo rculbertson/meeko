@@ -28,9 +28,9 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime, time
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-from meeko.sessions import UNTITLED
+from meeko.sessions import UNTITLED, SearchHit
 from meeko.tools.dispatch import ToolDefinition
 
 if TYPE_CHECKING:
@@ -294,7 +294,7 @@ def _parse_list_args(args: dict) -> _ListCriteria | str:
     return _ListCriteria(query, since, until, since_iso, until_iso)
 
 
-def _format_results(results: Sequence[Any], criteria: str) -> str:
+def _format_results(results: Sequence[SearchHit], criteria: str) -> str:
     """Render search hits as lines Sonnet can read back."""
     lines = [f"Found {len(results)} session(s) {criteria}:"]
     for i, r in enumerate(results, 1):
@@ -337,7 +337,7 @@ async def _handle_load(
     if session_id == current_session_id:
         return "That's the current session — already loaded."
     manager.request_load(session_id)
-    title = row.get("title") or UNTITLED
+    title = row["title"] or UNTITLED
     logger.info(
         "load_session tool called for %s; will swap history after SPEAKING",
         session_id[:8],

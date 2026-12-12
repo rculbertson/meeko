@@ -64,7 +64,7 @@ async def apply_post_turn_session_change(
             )
             session_manager.clear()
             return State.LISTENING
-        profile_manager.rebind_profile(str(target_row["profile_name"]))
+        profile_manager.rebind_profile(target_row["profile_name"])
         turns = await store.load_turns(target_id)
         claude.load_history(turns)
         claude.rebind_session(target_id)

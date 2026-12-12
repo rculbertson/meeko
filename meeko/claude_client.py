@@ -26,7 +26,7 @@ from anthropic.types.beta import (
     BetaWebSearchTool20260209Param,
 )
 
-from meeko.sessions import SessionStore
+from meeko.sessions import SessionStore, StoredTurn
 from meeko.tools.dispatch import ToolDispatcher
 
 logger = logging.getLogger("meeko")
@@ -599,7 +599,7 @@ class ClaudeClient:
     def set_system_prompt(self, prompt: str) -> None:
         self._profile_prompt = prompt
 
-    def load_history(self, messages: list[dict[str, Any]]) -> None:
+    def load_history(self, messages: Sequence[StoredTurn]) -> None:
         """Replace the history with turns loaded from SQLite. Stored turns
         are JSON the type checker can't see into; they were persisted from
         this class's own well-typed messages, so they're trusted as-is."""

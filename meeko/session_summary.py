@@ -23,11 +23,12 @@ the per-call cost at personal-use volumes. See docs/architecture.md §6.3.
 import asyncio
 import json
 import logging
+from collections.abc import Coroutine
 from typing import Any
 
 import anthropic
 
-from meeko.sessions import SessionStore
+from meeko.sessions import SessionStore, StoredTurn
 
 logger = logging.getLogger("meeko")
 
@@ -59,7 +60,7 @@ def _text_from_blocks(blocks: list[dict[str, Any]]) -> str:
     return " ".join(p for p in parts if p)
 
 
-def _build_transcript(turns: list[dict[str, Any]]) -> str:
+def _build_transcript(turns: list[StoredTurn]) -> str:
     """Build a plain-text transcript from the SQLite turn rows.
 
     User rows store the raw string; assistant rows store a list of
@@ -276,7 +277,7 @@ class SummaryScheduler:
         except Exception:
             logger.exception("Failed to close summary client")
 
-    def _track(self, coro) -> None:
+    def _track(self, coro: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)

@@ -16,6 +16,7 @@ from typing import Any
 from websockets.exceptions import ConnectionClosed
 
 from meeko.audio_io import AudioIO
+from meeko.deepgram_stt import DeepgramSTT, SttSession
 
 logger = logging.getLogger("meeko")
 
@@ -48,7 +49,7 @@ class SttSessionEndedError(RuntimeError):
     """
 
 
-async def keepalive_pump(stt_session, stop_event: asyncio.Event) -> None:
+async def keepalive_pump(stt_session: SttSession, stop_event: asyncio.Event) -> None:
     """Send a Deepgram KeepAlive every few seconds so the session stays
     open when we're not streaming audio.
 
@@ -103,10 +104,10 @@ async def run_session_workers(*workers: Coroutine[Any, Any, None]) -> None:
 class STTSupervisor:
     def __init__(
         self,
-        stt,
+        stt: DeepgramSTT,
         audio: AudioIO,
         stop_event: asyncio.Event,
-        on_session: Callable[[Any], Awaitable[None]],
+        on_session: Callable[[SttSession], Awaitable[None]],
         is_speaking: Callable[[], bool],
     ):
         self._stt = stt
