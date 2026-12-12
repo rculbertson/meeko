@@ -33,8 +33,12 @@ skills-lock.json
 .claude/*
 !.claude/settings.json
 
-# Local agent customizations & skills
-.agents/
+# Local agent customizations & skills (Amp orb setup stays tracked)
+.agents/*
+!.agents/setup
+
+# Amp orb portal registrations
+.amp/portals/*
 
 # Test fixtures (generated — see README)
 tests/fixtures/

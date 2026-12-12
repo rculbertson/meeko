@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb (Debian) to lint, type-check, and test Meeko.
+# Mirrors the install steps in .github/workflows/ci.yml. Idempotent: a warm
+# run from a stale snapshot skips work that is already done.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  local name=$1
+  shift
+  local start=$SECONDS
+  echo "==> $name"
+  "$@"
+  echo "    $name took $((SECONDS - start))s"
+}
+
+install_portaudio() {
+  # pyaudio compiles against PortAudio; without it `uv sync` fails.
+  if dpkg -s portaudio19-dev >/dev/null 2>&1; then
+    echo "    portaudio19-dev already installed"
+    return
+  fi
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq portaudio19-dev
+}
+
+step "PortAudio" install_portaudio
+step "Python $(cat .python-version)" uv python install
+step "uv sync" uv sync --locked --group dev
