@@ -283,6 +283,90 @@ def _create_wake_detector(
     )
 
 
+def _build_claude(
+    *,
+    config: MeekoConfig,
+    api_key: str,
+    profiles: dict[str, Profile],
+    store: SessionStore,
+    session_id: str | None,
+    history: list[StoredTurn] | None,
+    profile_manager: ProfileManager,
+    session_manager: SessionManager,
+    timer_manager: TimerManager,
+    weather_client: WeatherClient,
+) -> ClaudeClient:
+    """The conversation client, with its tools, bound to the session."""
+
+    # The row is created on the first persisted turn, so a run with no
+    # conversation leaves no empty session behind.
+    async def create_session_for_active_profile() -> str:
+        sid = await store.create_session(profile_manager.active_profile.name)
+        logger.info(
+            "Created session %s (profile=%s)",
+            sid[:8],
+            profile_manager.active_profile.name,
+        )
+        return sid
+
+    dispatcher = _build_dispatcher(
+        profiles,
+        profile_manager,
+        session_manager,
+        timer_manager,
+        weather_client,
+        store,
+        lambda: claude.session_id,
+    )
+    claude = ClaudeClient(
+        api_key=api_key,
+        system_prompt=profile_manager.active_profile.prompt,
+        dispatcher=dispatcher,
+        store=store,
+        session_id=session_id,
+        create_session_fn=create_session_for_active_profile,
+        compaction_trigger_tokens=config.compaction_trigger_tokens,
+        web_search_enabled=config.web_search_enabled,
+        web_search_max_uses=config.web_search_max_uses,
+        latitude=config.latitude,
+        longitude=config.longitude,
+    )
+    if history:
+        claude.load_history(history)
+    profile_manager.set_claude_client(claude)
+    return claude
+
+
+async def _wait_for_exit(
+    supervisor_task: asyncio.Task[None],
+    turn_worker_task: asyncio.Task[None],
+    stop_event: asyncio.Event,
+) -> None:
+    """Wait for the STT supervisor to finish, and raise if the turn worker
+    dies first.
+
+    The worker finishing before shutdown means it died; raising makes the
+    process exit non-zero so systemd restarts Meeko instead of listening
+    without answering. It may also return once stop_event is set, which is
+    a clean stop.
+    """
+    await asyncio.wait(
+        {supervisor_task, turn_worker_task}, return_when=asyncio.FIRST_COMPLETED
+    )
+    worker_died = turn_worker_task.done() and not supervisor_task.done()
+    if worker_died and not stop_event.is_set():
+        # .exception() on a cancelled task raises CancelledError, which
+        # run() would swallow into a clean exit.
+        cause = None if turn_worker_task.cancelled() else turn_worker_task.exception()
+        # Logged too: the raise only reaches stderr, not meeko.log.
+        logger.error(
+            "Turn worker stopped unexpectedly; exiting so systemd restarts Meeko",
+            exc_info=cause,
+        )
+        raise RuntimeError("Turn worker stopped unexpectedly") from cause
+    await supervisor_task
+
+
 async def run(resume: str | None = None, list_sessions: bool = False) -> None:
     load_dotenv()
     config_path, config_created = ensure_config_exists()
@@ -317,43 +401,18 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
         units=config.weather_units,
     )
 
-    # The row is created on the first persisted turn, so a run with no
-    # conversation leaves no empty session behind.
-    async def create_session_for_active_profile() -> str:
-        sid = await store.create_session(profile_manager.active_profile.name)
-        logger.info(
-            "Created session %s (profile=%s)",
-            sid[:8],
-            profile_manager.active_profile.name,
-        )
-        return sid
-
-    dispatcher = _build_dispatcher(
-        profiles,
-        profile_manager,
-        session_manager,
-        timer_manager,
-        weather_client,
-        store,
-        lambda: claude.session_id,
-    )
-
-    claude = ClaudeClient(
+    claude = _build_claude(
+        config=config,
         api_key=anthropic_key,
-        system_prompt=profile.prompt,
-        dispatcher=dispatcher,
+        profiles=profiles,
         store=store,
         session_id=session_id,
-        create_session_fn=create_session_for_active_profile,
-        compaction_trigger_tokens=config.compaction_trigger_tokens,
-        web_search_enabled=config.web_search_enabled,
-        web_search_max_uses=config.web_search_max_uses,
-        latitude=config.latitude,
-        longitude=config.longitude,
+        history=history,
+        profile_manager=profile_manager,
+        session_manager=session_manager,
+        timer_manager=timer_manager,
+        weather_client=weather_client,
     )
-    if history:
-        claude.load_history(history)
-    profile_manager.set_claude_client(claude)
 
     summaries = SummaryScheduler(
         store=store,
@@ -467,29 +526,7 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
     supervisor_task = asyncio.create_task(supervisor.run())
 
     try:
-        # The worker finishing before shutdown means it died; exit non-zero
-        # so systemd restarts Meeko instead of listening without answering.
-        # It may also return once stop_event is set, which is a clean stop.
-        await asyncio.wait(
-            {supervisor_task, turn_worker_task}, return_when=asyncio.FIRST_COMPLETED
-        )
-        if (
-            turn_worker_task.done()
-            and not supervisor_task.done()
-            and not stop_event.is_set()
-        ):
-            # .exception() on a cancelled task raises CancelledError, which
-            # the except below would swallow into a clean exit.
-            cause = (
-                None if turn_worker_task.cancelled() else turn_worker_task.exception()
-            )
-            # Logged too: the raise only reaches stderr, not meeko.log.
-            logger.error(
-                "Turn worker stopped unexpectedly; exiting so systemd restarts Meeko",
-                exc_info=cause,
-            )
-            raise RuntimeError("Turn worker stopped unexpectedly") from cause
-        await supervisor_task
+        await _wait_for_exit(supervisor_task, turn_worker_task, stop_event)
     except asyncio.CancelledError:
         pass
     finally:
