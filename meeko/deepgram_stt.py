@@ -6,12 +6,15 @@ lifecycle via ``async with DeepgramSTT(...).session() as stt: ...``.
 """
 
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from typing import Any
 
 from deepgram import AsyncDeepgramClient
 from deepgram.listen.v2 import client as _dg_client
 from deepgram.listen.v2 import raw_client as _dg_raw_client
+from deepgram.listen.v2.socket_client import AsyncV2SocketClient
 
 logger = logging.getLogger("meeko")
 
@@ -39,7 +42,7 @@ _PATCH_TARGETS = (_dg_client, _dg_raw_client)
 _orig_ws_connect = _dg_raw_client.websockets_client_connect  # pyright: ignore[reportPrivateImportUsage]
 
 
-def _connect_with_tight_pings(*args, **kwargs):
+def _connect_with_tight_pings(*args: Any, **kwargs: Any) -> Any:
     kwargs.setdefault("ping_interval", _STT_PING_INTERVAL_S)
     kwargs.setdefault("ping_timeout", _STT_PING_TIMEOUT_S)
     return _orig_ws_connect(*args, **kwargs)
@@ -62,17 +65,17 @@ class DeepgramSTT:
         self._client = AsyncDeepgramClient(api_key=api_key)
 
     @asynccontextmanager
-    async def session(self):
+    async def session(self) -> AsyncIterator[SttSession]:
         async with self._client.listen.v2.connect(
             model=MODEL,
             encoding=ENCODING,
             sample_rate=SAMPLE_RATE,
         ) as socket:
-            yield _Session(socket)
+            yield SttSession(socket)
 
 
-class _Session:
-    def __init__(self, socket):
+class SttSession:
+    def __init__(self, socket: AsyncV2SocketClient):
         self._socket = socket
 
     async def send_audio(self, pcm: bytes) -> None:
@@ -88,7 +91,7 @@ class _Session:
         the ping_interval / ping_timeout we set at module load."""
         await self._socket._websocket.ping()
 
-    async def events(self):
+    async def events(self) -> AsyncIterator[TurnEvent]:
         """Yield TurnEvent objects for each turn_info message.
 
         Non-turn-info messages (Connected, stray bytes) are logged and

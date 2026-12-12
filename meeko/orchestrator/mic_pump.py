@@ -24,6 +24,7 @@ import asyncio
 import logging
 
 from meeko.audio_io import AudioIO
+from meeko.deepgram_stt import SttSession
 from meeko.orchestrator.idle import IdleController
 from meeko.orchestrator.state import State, StateManager
 from meeko.wake_word import WakeWordDetector
@@ -57,7 +58,7 @@ class MicPump:
         self._stop_event = stop_event
         self._mute_mic_while_speaking = mute_mic_while_speaking
 
-    async def run(self, stt_session) -> None:
+    async def run(self, stt_session: SttSession) -> None:
         """Pump until shutdown. One pump per STT session."""
         while not self._stop_event.is_set():
             try:
@@ -68,7 +69,7 @@ class MicPump:
                 continue
             await self.route_chunk(data, stt_session)
 
-    async def route_chunk(self, data: bytes, stt_session) -> None:
+    async def route_chunk(self, data: bytes, stt_session: SttSession) -> None:
         """Send one mic chunk wherever the current state says it goes."""
         if self._state.state == State.IDLE:
             if self._wake_detector is None:
