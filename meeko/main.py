@@ -333,7 +333,6 @@ def _build_claude(
     )
     if history:
         claude.load_history(history)
-    profile_manager.set_claude_client(claude)
     return claude
 
 
@@ -415,6 +414,7 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
         timer_manager=timer_manager,
         weather_client=weather_client,
     )
+    profile_manager.set_claude_client(claude)
 
     summaries = SummaryScheduler(
         store=store,

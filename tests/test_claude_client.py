@@ -672,7 +672,6 @@ def test_compaction_trigger_kwarg_threads_into_context_management(fake_anthropic
 
 
 def test_serialize_server_tool_use_strips_helper_fields():
-
     block = SimpleNamespace(
         type="server_tool_use",
         id="srvtoolu_abc",
@@ -704,7 +703,6 @@ def _caller_obj():
 
 
 def test_serialize_server_tool_use_preserves_caller():
-
     block = SimpleNamespace(
         type="server_tool_use",
         id="srvtoolu_nested",
@@ -722,7 +720,6 @@ def test_serialize_server_tool_use_preserves_caller():
 
 
 def test_serialize_web_search_tool_result_preserves_caller():
-
     block = SimpleNamespace(
         type="web_search_tool_result",
         tool_use_id="srvtoolu_nested",
@@ -785,7 +782,6 @@ def test_serialize_nested_search_turn_keeps_every_caller():
 
 
 def test_serialize_web_search_tool_result_preserves_encrypted_content():
-
     result_item = SimpleNamespace(
         type="web_search_result",
         url="https://example.com/a",
@@ -814,7 +810,6 @@ def test_serialize_web_search_tool_result_preserves_encrypted_content():
 
 
 def test_serialize_web_search_tool_result_error_shape():
-
     error_content = SimpleNamespace(
         type="web_search_tool_result_error",
         error_code="max_uses_exceeded",
@@ -1476,7 +1471,6 @@ def test_stranded_server_tool_use_is_dropped_once_a_turn_follows():
 
 
 def test_answered_server_tool_uses_survive():
-
     content = [
         {
             "type": "server_tool_use",

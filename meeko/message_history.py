@@ -4,6 +4,8 @@
 input shape stored in history and SQLite. `repaired` builds the
 send-time view of that history, fixing the tool pairings a cancelled
 turn left half-finished, so stored history stays verbatim.
+`interrupted_results` builds the tool results that stand in for calls a
+cancel cut short.
 """
 
 from typing import Any, cast

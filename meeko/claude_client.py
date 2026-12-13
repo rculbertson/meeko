@@ -195,7 +195,7 @@ def _with_cache_breakpoint(
             {"type": "text", "text": content, "cache_control": _CACHE_CONTROL}
         ]
     else:
-        # Stored blocks are always dicts (see _serialize_block), though the
+        # Stored blocks are always dicts (see serialize_block), though the
         # SDK's union also admits its response models. Not every block type
         # declares cache_control, hence the cast; the API accepts it on the
         # ones Meeko sends.
