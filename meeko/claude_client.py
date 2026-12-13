@@ -126,7 +126,8 @@ def _serialize_block(block: Any) -> BetaContentBlockParam:
         return {"type": "text", "text": block.text}
     if block.type == "tool_use":
         # Client tools carry `caller` only under programmatic tool calling
-        # (`allowed_callers`), which Meeko doesn't enable yet.
+        # (`allowed_callers`), which Meeko doesn't enable yet. Kept so that
+        # enabling it can't silently bring back the missing-`caller` 400.
         return _with_caller(
             {
                 "type": "tool_use",
@@ -290,8 +291,10 @@ def _with_cache_breakpoint(
             {"type": "text", "text": content, "cache_control": _CACHE_CONTROL}
         ]
     else:
-        # Not every block type declares cache_control, hence the cast; the
-        # API accepts it on the ones Meeko sends.
+        # Stored blocks are always dicts (see serialize_block), though the
+        # SDK's union also admits its response models. Not every block type
+        # declares cache_control, hence the cast; the API accepts it on the
+        # ones Meeko sends.
         new_content = list(content)
         tail = new_content[-1]
         if isinstance(tail, dict):
@@ -344,7 +347,8 @@ def _drop_stranded_server_tool_uses(
     messages: list[BetaMessageParam],
 ) -> list[BetaMessageParam]:
     """Return a copy of `messages` with unanswered *server* tool uses
-    dropped from every assistant message except the last one.
+    dropped from every assistant message except the conversation's final
+    message.
 
     A `pause_turn` round ends with a `server_tool_use` the server is
     still working on. While that round is the last message, the orphan
@@ -452,9 +456,9 @@ def _pair_orphan_tool_uses(
 
     The API rejects any request containing an unanswered tool_use, so one
     orphan would 400 every later turn of the session, and every
-    `--resume` of it. A barge-in leaves one behind when it lands while a
-    tool runs, or while stream_turn is suspended at `yield tail` between
-    committing the tool_use and dispatching it.
+    `--resume` of it. A cancel (barge-in or shutdown) leaves one behind
+    when it lands while a tool runs, or while stream_turn is suspended at
+    `yield tail` between committing the tool_use and dispatching it.
     """
     out: list[BetaMessageParam] = []
     pending: list[str] = []
@@ -635,8 +639,9 @@ class ClaudeClient:
             return
         partial: list[BetaContentBlockParam] = [{"type": "text", "text": text}]
         self._messages.append({"role": "assistant", "content": partial})
-        # Best-effort: at shutdown asyncio finalizes this generator after
-        # the store is closed.
+        # Best-effort: at shutdown asyncio finalizes stream_turn after the
+        # store is closed, so this can fail. The in-memory commit above is
+        # what the next turn needs.
         try:
             await self._persist("assistant", partial)
         except Exception:
@@ -648,9 +653,9 @@ class ClaudeClient:
     async def _commit_assistant(
         self, assistant_blocks: list[BetaContentBlockParam]
     ) -> None:
-        # Called before stream_turn yields the trailing sentence: a cancel
-        # at that `yield` fires outside its try/except, and the round
-        # would go unrecorded.
+        # Must run before stream_turn yields the trailing sentence: a cancel
+        # at that `yield` raises GeneratorExit outside its try/except, so a
+        # commit placed after the yield would never run.
         #
         # The compaction summary stays in memory, so the server doesn't
         # re-summarize the prefix, but not on disk, which keeps the

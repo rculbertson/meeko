@@ -11,8 +11,9 @@ as its own sub-task so a barge-in can cancel just that turn and leave the
 worker running; a shutdown cancel of the worker itself must still
 propagate. Both arrive in the worker as the same `CancelledError`, and the
 only thing that tells them apart is the flag `request_barge_in()` sets
-before cancelling. `stop_event` can't, because asyncio shutdown cancels
-the worker before `run()`'s `finally` in meeko/main.py sets it.
+before cancelling. `stop_event` can't, because main()'s signal handler
+cancels every task, the worker included, before `run()`'s `finally` in
+meeko/main.py sets it.
 """
 
 import asyncio
@@ -113,8 +114,9 @@ class TurnWorker:
                 "[timing] turn_total_eot_to_speak_done=%dms",
                 int((time.perf_counter() - t_turn) * 1000),
             )
-            # Not caught: a failure here ends the worker, and run() exits
-            # non-zero so systemd restarts Meeko with clean state.
+            # Not caught, here or on the sentinel path: a failure ends the
+            # worker, and meeko.main.run() exits non-zero so systemd restarts
+            # Meeko with clean state.
             new_state = await self._apply_session_change()
             if new_state == State.LISTENING:
                 self._idle.start_post_turn()

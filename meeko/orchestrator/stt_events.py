@@ -73,6 +73,8 @@ class SttEventRouter:
             # Barge-in: the user talks over the reply, or before its first
             # audio (often over a second after EndOfTurn).
             self._request_barge_in()
+            # Must follow the barge-in: set_listening_active is a no-op until
+            # request_barge_in has moved state to LISTENING.
             self._state.set_listening_active(True)
         elif self._state.state == State.LISTENING:
             self._state.set_listening_active(True)
@@ -84,7 +86,8 @@ class SttEventRouter:
             return
         if self._state.state == State.SPEAKING:
             # No StartOfTurn barged in first, so this is residual echo.
-            # A burst of these at INFO means AEC stopped working.
+            # The count goes out at INFO (the transcript stays DEBUG): a
+            # burst of these means AEC stopped working.
             logger.info("[echo?] dropped a %d-char transcript", len(text))
             logger.debug("[echo?] %s", text)
             return

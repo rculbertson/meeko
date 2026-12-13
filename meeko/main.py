@@ -478,7 +478,9 @@ async def run(resume: str | None = None, list_sessions: bool = False) -> None:
             and not supervisor_task.done()
             and not stop_event.is_set()
         ):
-            # .exception() on a cancelled task raises CancelledError, which
+            # Shutdown never reaches here: it cancels run() too, so the wait
+            # raises first. A cancelled worker means a CancelledError leaked
+            # out of a turn, and .exception() on it raises CancelledError, which
             # the except below would swallow into a clean exit.
             cause = (
                 None if turn_worker_task.cancelled() else turn_worker_task.exception()
