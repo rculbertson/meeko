@@ -24,6 +24,7 @@ import asyncio
 import logging
 from collections.abc import Callable
 
+from meeko.deepgram_stt import SttSession, TurnEvent
 from meeko.orchestrator.idle import IdleController
 from meeko.orchestrator.state import State, StateManager
 
@@ -48,7 +49,7 @@ class SttEventRouter:
         self._request_barge_in = request_barge_in
         self._stop_event = stop_event
 
-    async def run(self, stt_session) -> None:
+    async def run(self, stt_session: SttSession) -> None:
         """Drain the session's events until it ends or we're shutting down."""
         # If we want to make it faster, we can also use EagerEndOfTurn and
         # TurnResumed events which allows us to send text to the LLM eagerly.
@@ -60,7 +61,7 @@ class SttEventRouter:
                 return
             await self.handle(ev)
 
-    async def handle(self, ev) -> None:
+    async def handle(self, ev: TurnEvent) -> None:
         """Route one turn event. Ignores event types we don't act on."""
         if ev.event == "StartOfTurn":
             self._on_start_of_turn()
@@ -92,7 +93,7 @@ class SttEventRouter:
             # EndOfTurn → PROCESSING.
             self._state.set_listening_active(True)
 
-    async def _on_end_of_turn(self, ev) -> None:
+    async def _on_end_of_turn(self, ev: TurnEvent) -> None:
         text = ev.transcript.strip()
         if self._state.state == State.IDLE:
             # Safety belt: Deepgram shouldn't emit turns while we're

@@ -8,6 +8,8 @@ import array
 import asyncio
 import concurrent.futures
 import logging
+from collections.abc import Mapping
+from typing import cast
 
 import pyaudio
 
@@ -115,8 +117,15 @@ class AudioIO:
             max_workers=1, thread_name_prefix="meeko-spk"
         )
 
-    def _mic_callback(self, in_data, frame_count, time_info, status):
-        mono = _left_channel(in_data, self._input_channels)
+    def _mic_callback(
+        self,
+        in_data: bytes | None,
+        frame_count: int,
+        time_info: Mapping[str, float],
+        status: int,
+    ) -> tuple[None, int]:
+        # Input-only stream: PortAudio passes None only to output callbacks.
+        mono = _left_channel(cast(bytes, in_data), self._input_channels)
 
         def enqueue() -> None:
             try:

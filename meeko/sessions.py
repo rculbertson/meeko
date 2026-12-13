@@ -18,11 +18,11 @@ import json
 import os
 import sqlite3
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 
 def _fts_literal_query(text: str) -> str:
@@ -84,6 +84,31 @@ CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
 UNTITLED = "(untitled)"
 
 
+class SessionRow(TypedDict):
+    id: str
+    profile_name: str
+    last_active: str
+    title: str | None
+
+
+class SessionListing(SessionRow):
+    turn_count: int
+
+
+class SearchHit(TypedDict):
+    session_id: str
+    title: str | None
+    last_active: str
+
+
+class StoredTurn(TypedDict):
+    """One row of the turn log, in the Anthropic message shape: a plain
+    string for user speech, a list of content blocks otherwise."""
+
+    role: str
+    content: str | list[dict[str, Any]]
+
+
 def default_db_path() -> Path:
     """Default DB location, following the XDG Base Directory spec.
 
@@ -132,7 +157,7 @@ class SessionStore:
             )
         return session_id
 
-    async def _run(self, fn, *args):
+    async def _run[*Ts, R](self, fn: Callable[[*Ts], R], *args: *Ts) -> R:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, fn, *args)
 
@@ -160,19 +185,24 @@ class SessionStore:
     ) -> None:
         await self._run(self._persist_turn_sync, session_id, role, content)
 
-    def _get_latest_session_sync(self) -> dict[str, Any] | None:
+    def _get_latest_session_sync(self) -> SessionRow | None:
         row = self._conn.execute(
-            "SELECT id, profile_name, last_active FROM sessions "
+            "SELECT id, profile_name, last_active, title FROM sessions "
             "ORDER BY last_active DESC LIMIT 1"
         ).fetchone()
         if row is None:
             return None
-        return {"id": row[0], "profile_name": row[1], "last_active": row[2]}
+        return {
+            "id": row[0],
+            "profile_name": row[1],
+            "last_active": row[2],
+            "title": row[3],
+        }
 
-    async def get_latest_session(self) -> dict[str, Any] | None:
+    async def get_latest_session(self) -> SessionRow | None:
         return await self._run(self._get_latest_session_sync)
 
-    def _get_session_sync(self, session_id: str) -> dict[str, Any] | None:
+    def _get_session_sync(self, session_id: str) -> SessionRow | None:
         row = self._conn.execute(
             "SELECT id, profile_name, last_active, title FROM sessions WHERE id = ?",
             (session_id,),
@@ -186,10 +216,10 @@ class SessionStore:
             "title": row[3],
         }
 
-    async def get_session(self, session_id: str) -> dict[str, Any] | None:
+    async def get_session(self, session_id: str) -> SessionRow | None:
         return await self._run(self._get_session_sync, session_id)
 
-    def _list_sessions_sync(self) -> list[dict[str, Any]]:
+    def _list_sessions_sync(self) -> list[SessionListing]:
         rows = self._conn.execute(
             "SELECT s.id, s.profile_name, s.last_active, COUNT(t.id), s.title "
             "FROM sessions s LEFT JOIN turns t ON t.session_id = s.id "
@@ -207,17 +237,17 @@ class SessionStore:
             for r in rows
         ]
 
-    async def list_sessions(self) -> list[dict[str, Any]]:
+    async def list_sessions(self) -> list[SessionListing]:
         return await self._run(self._list_sessions_sync)
 
-    def _load_turns_sync(self, session_id: str) -> list[dict[str, Any]]:
+    def _load_turns_sync(self, session_id: str) -> list[StoredTurn]:
         rows = self._conn.execute(
             "SELECT role, content FROM turns WHERE session_id = ? ORDER BY id",
             (session_id,),
         ).fetchall()
         return [{"role": r[0], "content": json.loads(r[1])} for r in rows]
 
-    async def load_turns(self, session_id: str) -> list[dict[str, Any]]:
+    async def load_turns(self, session_id: str) -> list[StoredTurn]:
         return await self._run(self._load_turns_sync, session_id)
 
     def _touch_session_sync(self, session_id: str) -> None:
@@ -311,7 +341,7 @@ class SessionStore:
         since: str | None,
         until: str | None,
         limit: int,
-    ) -> list[dict[str, Any]]:
+    ) -> list[SearchHit]:
         match = _fts_literal_query(query) if query else ""
         date_clauses: list[str] = []
         date_params: list[Any] = []
@@ -357,7 +387,7 @@ class SessionStore:
         since: str | None = None,
         until: str | None = None,
         limit: int = 5,
-    ) -> list[dict[str, Any]]:
+    ) -> list[SearchHit]:
         """Search sessions by keyword and/or `last_active` range.
 
         ``query`` runs an FTS5 match over titles/summaries/transcripts of

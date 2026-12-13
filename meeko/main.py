@@ -32,7 +32,7 @@ from meeko.config import (
     load_config,
     load_profiles,
 )
-from meeko.deepgram_stt import DeepgramSTT
+from meeko.deepgram_stt import DeepgramSTT, SttSession
 from meeko.deepgram_tts import DeepgramTTS
 from meeko.leds import LedController
 from meeko.orchestrator.idle import IdleController
@@ -42,7 +42,7 @@ from meeko.orchestrator.state import State, StateManager
 from meeko.orchestrator.stt_events import SttEventRouter
 from meeko.orchestrator.turn_worker import TurnWorker
 from meeko.session_summary import SummaryScheduler
-from meeko.sessions import UNTITLED, SessionStore
+from meeko.sessions import UNTITLED, SessionRow, SessionStore, StoredTurn
 from meeko.speaker import Speaker
 from meeko.stt_supervisor import (
     STTSupervisor,
@@ -136,7 +136,7 @@ async def _list_sessions_cmd(store: SessionStore) -> None:
         )
 
 
-async def _resolve_resume(store: SessionStore, resume: str) -> dict[str, object] | None:
+async def _resolve_resume(store: SessionStore, resume: str) -> SessionRow | None:
     """Return the session row to resume, or None to fall back to new."""
     if resume == RESUME_LATEST:
         row = await store.get_latest_session()
@@ -172,12 +172,12 @@ async def _init_session_state(
     resume: str | None,
     profiles: dict[str, Profile],
     default_profile_name: str,
-) -> tuple[Profile, str | None, list[dict] | None]:
+) -> tuple[Profile, str | None, list[StoredTurn] | None]:
     """Resolve the active profile, session id, and prior history (if any).
 
     For fresh starts (no resume), session_id is None — the row is
     created lazily on the first persisted turn (see ClaudeClient)."""
-    resumed_row: dict[str, object] | None = None
+    resumed_row: SessionRow | None = None
     if resume is not None:
         try:
             resumed_row = await _resolve_resume(store, resume)
@@ -186,8 +186,8 @@ async def _init_session_state(
             raise
 
     if resumed_row is not None:
-        session_id = str(resumed_row["id"])
-        stored_profile = str(resumed_row["profile_name"])
+        session_id = resumed_row["id"]
+        stored_profile = resumed_row["profile_name"]
         profile = profiles.get(stored_profile)
         if profile is None:
             # The session's profile was renamed or removed from the config
@@ -293,7 +293,7 @@ def _create_wake_detector(
     )
 
 
-async def run(resume: str | None = None, list_sessions: bool = False):
+async def run(resume: str | None = None, list_sessions: bool = False) -> None:
     load_dotenv()
     config_path, config_created = ensure_config_exists()
     config = load_config(config_path)
@@ -474,7 +474,7 @@ async def run(resume: str | None = None, list_sessions: bool = False):
         stop_event=stop_event,
     )
 
-    async def on_session(stt_session) -> None:
+    async def on_session(stt_session: SttSession) -> None:
         # The turn worker is intentionally NOT in this group — it lives at
         # run() scope and outlives individual STT sessions, so an STT
         # blip mid-reply doesn't cut TTS off mid-sentence and doesn't
@@ -580,7 +580,7 @@ def main() -> None:
     args = _parse_args()
     loop = asyncio.new_event_loop()
 
-    def handle_signal():
+    def handle_signal() -> None:
         for task in asyncio.all_tasks(loop):
             task.cancel()
 
