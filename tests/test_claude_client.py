@@ -179,7 +179,9 @@ async def test_system_blocks_include_location_when_coords_set(fake_anthropic):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("latitude", "longitude"), [(None, None), (40.0, None)])
+@pytest.mark.parametrize(
+    ("latitude", "longitude"), [(None, None), (40.0, None), (None, -73.9857)]
+)
 async def test_system_blocks_omit_location_without_both_coords(
     fake_anthropic, latitude, longitude
 ):

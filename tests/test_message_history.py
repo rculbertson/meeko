@@ -96,7 +96,6 @@ def test_a_trailing_client_tool_use_is_answered():
 
 
 def test_serialize_server_tool_use_strips_helper_fields():
-
     block = SimpleNamespace(
         type="server_tool_use",
         id="srvtoolu_abc",
@@ -128,7 +127,6 @@ def _caller_obj():
 
 
 def test_serialize_server_tool_use_preserves_caller():
-
     block = SimpleNamespace(
         type="server_tool_use",
         id="srvtoolu_nested",
@@ -146,7 +144,6 @@ def test_serialize_server_tool_use_preserves_caller():
 
 
 def test_serialize_web_search_tool_result_preserves_caller():
-
     block = SimpleNamespace(
         type="web_search_tool_result",
         tool_use_id="srvtoolu_nested",
@@ -205,7 +202,6 @@ def test_serialize_nested_search_turn_keeps_every_caller():
 
 
 def test_serialize_web_search_tool_result_preserves_encrypted_content():
-
     result_item = SimpleNamespace(
         type="web_search_result",
         url="https://example.com/a",
@@ -234,7 +230,6 @@ def test_serialize_web_search_tool_result_preserves_encrypted_content():
 
 
 def test_serialize_web_search_tool_result_error_shape():
-
     error_content = SimpleNamespace(
         type="web_search_tool_result_error",
         error_code="max_uses_exceeded",
@@ -303,7 +298,6 @@ def test_stranded_server_tool_use_is_dropped_once_a_turn_follows():
 
 
 def test_answered_server_tool_uses_survive():
-
     content = [
         {
             "type": "server_tool_use",
@@ -515,11 +509,10 @@ def test_repaired_applies_both_repairs_to_one_history():
     # The stranded server call is gone; its message keeps its text.
     assert out[1]["content"] == [{"type": "text", "text": "Looking."}]
     # The client tool_use is answered, and the results lead the user turn.
-    answered = out[3]["content"]
-    assert answered[0]["type"] == "tool_result"
-    assert answered[0]["tool_use_id"] == "toolu_a"
-    assert answered[0]["is_error"] is True
-    assert answered[1] == {"type": "text", "text": "never mind"}
+    assert out[3]["content"] == [
+        _interrupted("toolu_a"),
+        {"type": "text", "text": "never mind"},
+    ]
     # Input untouched — stored history stays verbatim.
     assert len(messages[1]["content"]) == 2
 
