@@ -164,6 +164,13 @@ async def test_get_latest_returns_most_recent_by_last_active(store):
     latest = await store.get_latest_session()
     assert latest["id"] == a
     assert latest["profile_name"] == "query"
+    assert latest["title"] is None
+
+    # Same SessionRow shape as get_session, including the title once set.
+    await store.update_session_metadata(a, "Ping test", "A summary.", "USER: ping")
+    latest = await store.get_latest_session()
+    assert latest["title"] == "Ping test"
+    assert latest == await store.get_session(a)
 
 
 async def test_get_session_by_id(store):

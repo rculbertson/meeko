@@ -9,12 +9,14 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deepgram import AsyncDeepgramClient
 from deepgram.listen.v2 import client as _dg_client
 from deepgram.listen.v2 import raw_client as _dg_raw_client
-from deepgram.listen.v2.socket_client import AsyncV2SocketClient
+
+if TYPE_CHECKING:
+    from deepgram.listen.v2.socket_client import AsyncV2SocketClient
 
 logger = logging.getLogger("meeko")
 
