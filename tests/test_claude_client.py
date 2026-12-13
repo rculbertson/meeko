@@ -440,6 +440,37 @@ async def test_breakpoint_applied_each_round_in_tool_use_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_breakpoint_marks_only_the_last_block_of_a_multi_block_tail(
+    fake_anthropic,
+):
+    """After a barge-in mid-tool, the last message is the interrupted
+    result followed by the user's words. Only the final block gets the
+    breakpoint: the API allows four per request, the system prompt uses
+    one, and a breakpoint anywhere else caches the wrong prefix."""
+    client = _make_client()
+    client.load_history(
+        [
+            {"role": "user", "content": "weather?"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "echo", "input": {}}
+                ],
+            },
+        ]
+    )
+    await _drain(client.stream_turn("never mind"))
+    first, last = fake_anthropic["client"].captured[0]["messages"][-1]["content"]
+    assert first["type"] == "tool_result"
+    assert "cache_control" not in first
+    assert last == {
+        "type": "text",
+        "text": "never mind",
+        "cache_control": {"type": "ephemeral"},
+    }
+
+
+@pytest.mark.asyncio
 async def test_stream_turn_sends_compaction_context_management(fake_anthropic):
     client = _make_client()
     await _drain(client.stream_turn("hello"))

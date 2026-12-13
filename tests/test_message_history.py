@@ -7,7 +7,6 @@ freely.
 """
 
 from types import SimpleNamespace
-from unittest.mock import ANY
 
 from meeko.message_history import repaired, serialize_block
 
@@ -20,11 +19,19 @@ def _tool_result(tid: str, content: str = "ok") -> dict:
     return {"type": "tool_result", "tool_use_id": tid, "content": content}
 
 
+class _NonEmptyText:
+    """Equal to any non-blank string: the exact wording can change, but an
+    empty result would never tell Sonnet its tool call was interrupted."""
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, str) and bool(other.strip())
+
+
 def _interrupted(tid: str) -> dict:
     return {
         "type": "tool_result",
         "tool_use_id": tid,
-        "content": ANY,
+        "content": _NonEmptyText(),
         "is_error": True,
     }
 
