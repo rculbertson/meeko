@@ -91,6 +91,8 @@ class SttEventRouter:
             logger.info("[echo?] dropped a %d-char transcript", len(text))
             logger.debug("[echo?] %s", text)
             return
+        # Before the empty-transcript return, or that path leaves the ring
+        # on the bright "hearing you" cyan.
         self._state.set_listening_active(False)
         if not text:
             return
