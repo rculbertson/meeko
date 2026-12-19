@@ -188,7 +188,10 @@ def _with_cache_breakpoint(
     if not messages:
         return messages
     out = list(messages)
-    content = out[-1]["content"]
+    last = out[-1]
+    if last["role"] == "system":
+        return out
+    content = last["content"]
     new_content: list[BetaContentBlockParam]
     if isinstance(content, str):
         new_content = [
@@ -205,7 +208,10 @@ def _with_cache_breakpoint(
             new_content[-1] = cast(
                 BetaContentBlockParam, {**tail, "cache_control": _CACHE_CONTROL}
             )
-    out[-1] = {**out[-1], "content": new_content}
+    if last["role"] == "user":
+        out[-1] = {"role": "user", "content": new_content}
+    else:
+        out[-1] = {"role": "assistant", "content": new_content}
     return out
 
 

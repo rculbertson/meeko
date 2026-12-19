@@ -14,6 +14,7 @@ from anthropic.types.beta import (
     BetaContentBlockParam,
     BetaMessageParam,
     BetaToolResultBlockParam,
+    BetaUserMessageParam,
 )
 
 
@@ -178,7 +179,7 @@ def _drop_stranded_server_tool_uses(
     out: list[BetaMessageParam] = []
     last = len(messages) - 1
     for i, msg in enumerate(messages):
-        content = msg["content"]
+        content = msg.get("content")
         if i == last or msg["role"] != "assistant" or not isinstance(content, list):
             out.append(msg)
             continue
@@ -202,7 +203,7 @@ def _server_tool_result_ids(messages: list[BetaMessageParam]) -> set[str]:
     """Every `tool_use_id` a server-tool result addresses, conversation-wide."""
     answered: set[str] = set()
     for msg in messages:
-        for block in _blocks(msg["content"]):
+        for block in _blocks(msg.get("content")):
             block_type = block.get("type")
             # "tool_result" (no prefix) is a client result — that side is
             # `_pair_orphan_tool_uses`'s business, not this one.
@@ -292,13 +293,13 @@ def _missing_results(
     """Interrupted results for whichever `pending` ids `msg` leaves unanswered."""
     if not pending:
         return []
-    answered = _tool_result_ids(msg["content"])
+    answered = _tool_result_ids(msg.get("content"))
     return interrupted_results([i for i in pending if i not in answered])
 
 
 def _lead_with_results(
-    msg: BetaMessageParam, filler: list[BetaToolResultBlockParam]
-) -> BetaMessageParam:
+    msg: BetaUserMessageParam, filler: list[BetaToolResultBlockParam]
+) -> BetaUserMessageParam:
     """`msg` with `filler` in front — tool_result blocks must lead the
     user message they sit in."""
     content = msg["content"]
