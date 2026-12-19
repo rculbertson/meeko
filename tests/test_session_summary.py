@@ -17,6 +17,7 @@ import pytest
 
 from meeko import session_summary
 from meeko.session_summary import (
+    _SUMMARY_OUTPUT_CONFIG,
     MAX_TOKENS,
     MODEL,
     SummaryScheduler,
@@ -117,11 +118,15 @@ async def test_summarize_session_writes_title_summary_transcript(store):
 
     await summarize_session(store, sid, client)
 
-    # Verify the Anthropic call shape.
+    # Verify the Anthropic call shape, including structured-output schema
+    # and the raised max_tokens ceiling (no explicit `thinking` override).
     client.messages.create.assert_awaited_once()
     kwargs = client.messages.create.await_args.kwargs
     assert kwargs["model"] == MODEL
+    assert MAX_TOKENS == 8192
     assert kwargs["max_tokens"] == MAX_TOKENS
+    assert "thinking" not in kwargs
+    assert kwargs["output_config"] == _SUMMARY_OUTPUT_CONFIG
     prompt = kwargs["messages"][0]["content"]
     assert "USER: let's build a todo app" in prompt
     assert "ASSISTANT: sounds good, what backend?" in prompt
@@ -193,18 +198,51 @@ async def test_summarize_session_handles_prose_wrapped_json(store):
     assert row == ("Quick chat", "Said hi, that was it.")
 
 
-async def test_summarize_session_survives_invalid_json(store):
+async def test_summarize_session_survives_invalid_json(store, caplog):
     sid = await store.create_session("query")
-    await store.persist_turn(sid, "user", "hi")
-    client = _fake_anthropic_client(
-        _text_response("sure, here's a summary: not-valid-json")
-    )
-    # Should not raise; should leave metadata NULL.
-    await summarize_session(store, sid, client)
+    await store.persist_turn(sid, "user", "Comparing Helix Midnight Luxe mattresses")
+    client = _fake_anthropic_client(_text_response("not-valid-json"))
+    # Should not raise; should leave metadata NULL so backfill retries,
+    # while still indexing the raw transcript for keyword recall.
+    with caplog.at_level(logging.WARNING, logger="meeko"):
+        await summarize_session(store, sid, client)
+    assert "stop=end_turn" in caplog.text
     row = store._conn.execute(
         "SELECT title, summary FROM sessions WHERE id = ?", (sid,)
     ).fetchone()
     assert row == (None, None)
+    assert await store.list_untitled_sessions_with_turns() == [sid]
+    hits = await store.search_sessions("Helix")
+    assert len(hits) == 1
+    assert hits[0]["session_id"] == sid
+    assert hits[0]["title"] is None
+
+
+async def test_summarize_session_rejects_max_tokens_truncation(store, caplog):
+    """Structured outputs don't guarantee valid/complete JSON on max_tokens,
+    so a truncated response must be rejected without writing partial metadata."""
+    sid = await store.create_session("query")
+    await store.persist_turn(sid, "user", "Comparing Helix Midnight Luxe mattresses")
+    client = _fake_anthropic_client(
+        SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    type="text",
+                    text='{"title": "Truncated", "summary": "Cut off..."}',
+                )
+            ],
+            stop_reason="max_tokens",
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger="meeko"):
+        await summarize_session(store, sid, client)
+    assert "stop=max_tokens" in caplog.text
+    row = store._conn.execute(
+        "SELECT title, summary FROM sessions WHERE id = ?", (sid,)
+    ).fetchone()
+    assert row == (None, None)
+    hits = await store.search_sessions("Helix")
+    assert [h["session_id"] for h in hits] == [sid]
 
 
 async def test_summarize_session_survives_missing_keys(store):
@@ -219,18 +257,33 @@ async def test_summarize_session_survives_missing_keys(store):
     assert row == (None, None)
 
 
-async def test_summarize_session_survives_anthropic_error(store):
+async def test_summarize_session_rejects_non_string_fields(store):
     sid = await store.create_session("query")
     await store.persist_turn(sid, "user", "hi")
-    client = MagicMock()
-    client.messages = MagicMock()
-    client.messages.create = AsyncMock(side_effect=RuntimeError("api down"))
-    # Must not propagate — summarization is best-effort.
+    client = _fake_anthropic_client(_text_response('{"title": 123, "summary": null}'))
     await summarize_session(store, sid, client)
     row = store._conn.execute(
         "SELECT title, summary FROM sessions WHERE id = ?", (sid,)
     ).fetchone()
     assert row == (None, None)
+
+
+async def test_summarize_session_survives_anthropic_error(store):
+    sid = await store.create_session("query")
+    await store.persist_turn(sid, "user", "Comparing Helix and Saatva mattresses")
+    client = MagicMock()
+    client.messages = MagicMock()
+    client.messages.create = AsyncMock(side_effect=RuntimeError("api down"))
+    # Must not propagate — summarization is best-effort, and the verbatim
+    # transcript must still be searchable via FTS.
+    await summarize_session(store, sid, client)
+    row = store._conn.execute(
+        "SELECT title, summary FROM sessions WHERE id = ?", (sid,)
+    ).fetchone()
+    assert row == (None, None)
+    hits = await store.search_sessions("Saatva")
+    assert [h["session_id"] for h in hits] == [sid]
+    assert hits[0]["title"] is None
 
 
 async def test_summarize_session_survives_non_text_first_block(store):
@@ -471,7 +524,10 @@ async def test_live_summarize_session(store):
     await store.persist_turn(
         session_id=session_id,
         role="user",
-        content="What should we name our open-source voice assistant project?",
+        content=(
+            'At 5\'6" and 131 lbs, I\'m comparing the "supportive plush" '
+            "Saatva RX vs Helix Midnight Luxe for our voice assistant notes."
+        ),
     )
     await store.persist_turn(
         session_id=session_id,
@@ -479,7 +535,10 @@ async def test_live_summarize_session(store):
         content=[
             {
                 "type": "text",
-                "text": "How about Meeko? It is friendly and memorable.",
+                "text": (
+                    "For a lightweight side sleeper, Helix Midnight Luxe is "
+                    'usually gentler than the "supportive plush" Saatva RX.'
+                ),
             }
         ],
     )
@@ -498,5 +557,5 @@ async def test_live_summarize_session(store):
     assert title and len(title.strip()) > 0
     assert summary and len(summary.strip()) > 0
 
-    results = await store.search_sessions("voice assistant")
+    results = await store.search_sessions("Helix")
     assert any(r["session_id"] == session_id for r in results)

@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS turns (
 
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, id);
 
--- FTS index populated once per session at end-of-session summarization.
+-- FTS index seeded with the raw transcript before summarization and
+-- updated with title/summary once end-of-session summarization succeeds.
 -- Standalone (not content=...) so we don't have to manage rowid mapping
 -- from the UUID-keyed sessions table. BM25 weights at query time give
 -- title/summary precedence over transcript (see search_sessions).
@@ -276,6 +277,25 @@ class SessionStore:
         """
         await self._run(self._set_session_profile_sync, session_id, profile_name)
 
+    def _upsert_fts_sync(
+        self,
+        session_id: str,
+        title: str,
+        summary: str,
+        transcript: str,
+    ) -> None:
+        # Upsert into the standalone FTS table: drop any prior row for
+        # this session (re-summarization or fallback indexing) and reinsert.
+        self._conn.execute(
+            "DELETE FROM sessions_fts WHERE session_id = ?",
+            (session_id,),
+        )
+        self._conn.execute(
+            "INSERT INTO sessions_fts (session_id, title, summary, transcript) "
+            "VALUES (?, ?, ?, ?)",
+            (session_id, title, summary, transcript),
+        )
+
     def _update_session_metadata_sync(
         self,
         session_id: str,
@@ -288,17 +308,26 @@ class SessionStore:
                 "UPDATE sessions SET title = ?, summary = ? WHERE id = ?",
                 (title, summary, session_id),
             )
-            # Upsert into the standalone FTS table: drop any prior row for
-            # this session (re-summarization is rare but safe) and reinsert.
-            self._conn.execute(
-                "DELETE FROM sessions_fts WHERE session_id = ?",
+            self._upsert_fts_sync(session_id, title, summary, transcript)
+
+    def _index_session_transcript_sync(self, session_id: str, transcript: str) -> None:
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT title, summary FROM sessions WHERE id = ?",
                 (session_id,),
-            )
-            self._conn.execute(
-                "INSERT INTO sessions_fts (session_id, title, summary, transcript) "
-                "VALUES (?, ?, ?, ?)",
-                (session_id, title, summary, transcript),
-            )
+            ).fetchone()
+            title = (row[0] or "") if row else ""
+            summary = (row[1] or "") if row else ""
+            self._upsert_fts_sync(session_id, title, summary, transcript)
+
+    async def index_session_transcript(self, session_id: str, transcript: str) -> None:
+        """Index a session's transcript in FTS without altering `sessions`.
+
+        Preserves any existing title/summary on the session row; for an
+        unsummarized session `sessions.title` stays NULL so startup
+        backfill still retries summarization while keyword search can
+        already match the transcript."""
+        await self._run(self._index_session_transcript_sync, session_id, transcript)
 
     def _list_untitled_sessions_with_turns_sync(self) -> list[str]:
         rows = self._conn.execute(
@@ -352,7 +381,7 @@ class SessionStore:
 
         if match:
             sql = (
-                "SELECT f.session_id, f.title, s.last_active "
+                "SELECT f.session_id, s.title, s.last_active "
                 "FROM sessions_fts f JOIN sessions s ON s.id = f.session_id "
                 "WHERE sessions_fts MATCH ?"
             )

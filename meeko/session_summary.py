@@ -6,9 +6,11 @@ short title + 2-4 sentence summary, and writes both back to the
 ``sessions`` row plus the FTS index.
 
 Summarization is fire-and-forget from the orchestrator's perspective —
-failures log and skip; the session just isn't indexed for voice resume.
-Never raises into the caller, so a flaky Anthropic call cannot block
-the wake cycle.
+failures log and skip. The verbatim transcript is indexed into FTS
+before the Anthropic call, so a failed summary still leaves the session
+searchable by transcript while keeping ``sessions.title`` NULL for
+startup backfill. Never raises into the caller, so a flaky Anthropic
+call cannot block the wake cycle.
 
 The ``transcript`` stored in the FTS index comes from extracting
 ``text`` blocks from the JSON-encoded turn content. Tool-use and
@@ -27,13 +29,44 @@ from collections.abc import Coroutine, Sequence
 from typing import Any
 
 import anthropic
+from anthropic.types import OutputConfigParam
 
 from meeko.sessions import SessionStore, StoredTurn
 
 logger = logging.getLogger("meeko")
 
 MODEL = "claude-sonnet-5"
-MAX_TOKENS = 1024
+# Sonnet 5 runs adaptive thinking by default, and thinking tokens share the
+# `max_tokens` budget with the JSON output; structured outputs don't guarantee
+# valid JSON if `stop_reason == "max_tokens"`. Raising the ceiling (instead of
+# passing thinking={"type": "disabled"}, which newer 5.5 models reject) gives
+# plenty of headroom for both reasoning and long summaries at zero extra cost
+# when unused.
+MAX_TOKENS = 8192
+
+_SUMMARY_OUTPUT_CONFIG: OutputConfigParam = {
+    "format": {
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Short descriptive title, 3-8 words.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": (
+                        "2-4 sentences covering: main topic, key ideas explored, "
+                        "decisions made, open questions, anything to return to."
+                    ),
+                },
+            },
+            "required": ["title", "summary"],
+            "additionalProperties": False,
+        },
+    }
+}
 
 # Chunking for very long transcripts is deferred (docs/architecture.md §6.3
 # notes ~150k tokens as the threshold). Today we send the whole thing;
@@ -42,12 +75,10 @@ MAX_TOKENS = 1024
 
 _PROMPT = """Summarize this brainstorming conversation for future reference.
 
-Return a bare JSON object — no prose before or after, no markdown code fences:
-{{
-    "title": "short descriptive title, 3-8 words",
-    "summary": "2-4 sentences covering: main topic, key ideas explored, \
-decisions made, open questions, anything to return to"
-}}
+Provide:
+- title: short descriptive title, 3-8 words
+- summary: 2-4 sentences covering main topic, key ideas explored, \
+decisions made, open questions, and anything to return to
 
 Transcript:
 {transcript}"""
@@ -109,6 +140,63 @@ def _extract_json_object(raw: str) -> str | None:
     return raw[start : end + 1]
 
 
+def _parse_summary_response(response: Any, session_id: str) -> tuple[str, str] | None:
+    """Extract `(title, summary)` from a Messages API response, or None."""
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "max_tokens":
+        logger.warning(
+            "summarize_session: response truncated (stop=max_tokens) for %s",
+            session_id,
+        )
+        return None
+
+    raw = _first_text(response.content)
+    if raw is None:
+        logger.warning(
+            "summarize_session: no text block in response for %s (stop=%s)",
+            session_id,
+            stop_reason,
+        )
+        return None
+
+    candidate = _extract_json_object(raw) or raw
+    try:
+        parsed = json.loads(candidate)
+        title = parsed["title"]
+        summary = parsed["summary"]
+        if not isinstance(title, str) or not isinstance(summary, str):
+            raise TypeError("title and summary must be strings")
+    except json.JSONDecodeError, KeyError, TypeError:
+        # The raw response paraphrases the conversation, so it goes to
+        # debug; the warning itself stays at INFO-visible level.
+        logger.warning(
+            "summarize_session: invalid JSON for %s (stop=%s)",
+            session_id,
+            stop_reason,
+        )
+        logger.debug("summarize_session: %s raw=%r", session_id, raw[:500])
+        return None
+
+    return title, summary
+
+
+async def _index_transcript_fallback(
+    store: SessionStore, session_id: str, transcript: str
+) -> None:
+    """Index the raw transcript in FTS before calling Anthropic.
+
+    Ensures keyword search finds the session even while summarization is
+    in flight or if the API call fails/is cancelled, while leaving
+    `sessions.title` untouched so startup backfill still retries."""
+    try:
+        await store.index_session_transcript(session_id, transcript)
+    except Exception:
+        logger.exception(
+            "summarize_session: failed to index fallback transcript for %s",
+            session_id,
+        )
+
+
 async def summarize_session(
     store: SessionStore,
     session_id: str,
@@ -136,10 +224,13 @@ async def summarize_session(
         )
         return
 
+    await _index_transcript_fallback(store, session_id, transcript)
+
     try:
         response = await anthropic_client.messages.create(
             model=MODEL,
             max_tokens=MAX_TOKENS,
+            output_config=_SUMMARY_OUTPUT_CONFIG,
             messages=[
                 {"role": "user", "content": _PROMPT.format(transcript=transcript)}
             ],
@@ -148,26 +239,10 @@ async def summarize_session(
         logger.exception("summarize_session: Anthropic call failed for %s", session_id)
         return
 
-    raw = _first_text(response.content)
-    if raw is None:
-        logger.warning(
-            "summarize_session: no text block in response for %s (stop=%s)",
-            session_id,
-            getattr(response, "stop_reason", None),
-        )
+    parsed = _parse_summary_response(response, session_id)
+    if parsed is None:
         return
-
-    candidate = _extract_json_object(raw) or raw
-    try:
-        parsed = json.loads(candidate)
-        title = parsed["title"]
-        summary = parsed["summary"]
-    except json.JSONDecodeError, KeyError, TypeError:
-        # The raw response paraphrases the conversation, so it goes to
-        # debug; the warning itself stays at INFO-visible level.
-        logger.warning("summarize_session: invalid JSON for %s", session_id)
-        logger.debug("summarize_session: %s raw=%r", session_id, raw[:500])
-        return
+    title, summary = parsed
 
     try:
         await store.update_session_metadata(
