@@ -299,6 +299,62 @@ async def test_update_session_metadata_is_idempotent(tmp_path, store):
     assert latest == ("second", "new", "new text")
 
 
+async def test_index_session_transcript_makes_untitled_session_searchable(
+    tmp_path, store
+):
+    """Fallback FTS indexing lets keyword search match an unsummarized
+    session while keeping sessions.title NULL for startup backfill."""
+    sid = await store.create_session("query")
+    await store.persist_turn(sid, "user", "Comparing Helix Midnight Luxe")
+    await store.index_session_transcript(sid, "USER: Comparing Helix Midnight Luxe")
+
+    hits = await store.search_sessions("Helix")
+    assert len(hits) == 1
+    assert hits[0]["session_id"] == sid
+    assert hits[0]["title"] is None
+    assert await store.list_untitled_sessions_with_turns() == [sid]
+
+    # Once summarization later succeeds, the FTS row is replaced cleanly.
+    await store.update_session_metadata(
+        sid,
+        title="Mattress research",
+        summary="Compared Helix Midnight Luxe.",
+        transcript="USER: Comparing Helix Midnight Luxe",
+    )
+    conn = sqlite3.connect(str(tmp_path / "meeko.db"))
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM sessions_fts WHERE session_id = ?", (sid,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 1
+    hits = await store.search_sessions("Helix")
+    assert hits[0]["title"] == "Mattress research"
+
+
+async def test_index_session_transcript_preserves_existing_title_and_summary(store):
+    """When a previously summarized session gets new turns and fallback
+    indexing runs before re-summarization, keep its existing title/summary."""
+    sid = await store.create_session("query")
+    await store.update_session_metadata(
+        sid,
+        title="Mattress research",
+        summary="Discussed Helix models.",
+        transcript="USER: Tell me about Helix",
+    )
+    await store.index_session_transcript(
+        sid, "USER: Tell me about Helix\nUSER: What about Saatva?"
+    )
+
+    by_title = await store.search_sessions("Mattress")
+    by_new_turn = await store.search_sessions("Saatva")
+    assert [h["session_id"] for h in by_title] == [sid]
+    assert by_title[0]["title"] == "Mattress research"
+    assert [h["session_id"] for h in by_new_turn] == [sid]
+    assert by_new_turn[0]["title"] == "Mattress research"
+
+
 async def test_list_untitled_sessions_with_turns_skips_empty_and_titled(store):
     """Backfill candidates: sessions that have turns but no title yet.
     Empty sessions and already-titled sessions must be excluded."""
