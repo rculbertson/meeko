@@ -6,9 +6,11 @@ short title + 2-4 sentence summary, and writes both back to the
 ``sessions`` row plus the FTS index.
 
 Summarization is fire-and-forget from the orchestrator's perspective —
-failures log and skip; the session just isn't indexed for voice resume.
-Never raises into the caller, so a flaky Anthropic call cannot block
-the wake cycle.
+failures log and skip. The verbatim transcript is indexed into FTS
+before the Anthropic call, so a failed summary still leaves the session
+searchable by transcript while keeping ``sessions.title`` NULL for
+startup backfill. Never raises into the caller, so a flaky Anthropic
+call cannot block the wake cycle.
 
 The ``transcript`` stored in the FTS index comes from extracting
 ``text`` blocks from the JSON-encoded turn content. Tool-use and
@@ -34,7 +36,13 @@ from meeko.sessions import SessionStore, StoredTurn
 logger = logging.getLogger("meeko")
 
 MODEL = "claude-sonnet-5"
-MAX_TOKENS = 1024
+# Sonnet 5 runs adaptive thinking by default, and thinking tokens share the
+# `max_tokens` budget with the JSON output; structured outputs don't guarantee
+# valid JSON if `stop_reason == "max_tokens"`. Raising the ceiling (instead of
+# passing thinking={"type": "disabled"}, which newer 5.5 models reject) gives
+# plenty of headroom for both reasoning and long summaries at zero extra cost
+# when unused.
+MAX_TOKENS = 8192
 
 _SUMMARY_OUTPUT_CONFIG: OutputConfigParam = {
     "format": {
@@ -135,6 +143,13 @@ def _extract_json_object(raw: str) -> str | None:
 def _parse_summary_response(response: Any, session_id: str) -> tuple[str, str] | None:
     """Extract `(title, summary)` from a Messages API response, or None."""
     stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "max_tokens":
+        logger.warning(
+            "summarize_session: response truncated (stop=max_tokens) for %s",
+            session_id,
+        )
+        return None
+
     raw = _first_text(response.content)
     if raw is None:
         logger.warning(

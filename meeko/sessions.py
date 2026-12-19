@@ -64,7 +64,8 @@ CREATE TABLE IF NOT EXISTS turns (
 
 CREATE INDEX IF NOT EXISTS idx_turns_session ON turns(session_id, id);
 
--- FTS index populated once per session at end-of-session summarization.
+-- FTS index seeded with the raw transcript before summarization and
+-- updated with title/summary once end-of-session summarization succeeds.
 -- Standalone (not content=...) so we don't have to manage rowid mapping
 -- from the UUID-keyed sessions table. BM25 weights at query time give
 -- title/summary precedence over transcript (see search_sessions).

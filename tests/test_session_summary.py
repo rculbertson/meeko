@@ -118,11 +118,14 @@ async def test_summarize_session_writes_title_summary_transcript(store):
 
     await summarize_session(store, sid, client)
 
-    # Verify the Anthropic call shape, including structured-output schema.
+    # Verify the Anthropic call shape, including structured-output schema
+    # and the raised max_tokens ceiling (no explicit `thinking` override).
     client.messages.create.assert_awaited_once()
     kwargs = client.messages.create.await_args.kwargs
     assert kwargs["model"] == MODEL
+    assert MAX_TOKENS == 8192
     assert kwargs["max_tokens"] == MAX_TOKENS
+    assert "thinking" not in kwargs
     assert kwargs["output_config"] == _SUMMARY_OUTPUT_CONFIG
     prompt = kwargs["messages"][0]["content"]
     assert "USER: let's build a todo app" in prompt
@@ -198,17 +201,12 @@ async def test_summarize_session_handles_prose_wrapped_json(store):
 async def test_summarize_session_survives_invalid_json(store, caplog):
     sid = await store.create_session("query")
     await store.persist_turn(sid, "user", "Comparing Helix Midnight Luxe mattresses")
-    client = _fake_anthropic_client(
-        SimpleNamespace(
-            content=[SimpleNamespace(type="text", text="not-valid-json")],
-            stop_reason="max_tokens",
-        )
-    )
+    client = _fake_anthropic_client(_text_response("not-valid-json"))
     # Should not raise; should leave metadata NULL so backfill retries,
     # while still indexing the raw transcript for keyword recall.
     with caplog.at_level(logging.WARNING, logger="meeko"):
         await summarize_session(store, sid, client)
-    assert "stop=max_tokens" in caplog.text
+    assert "stop=end_turn" in caplog.text
     row = store._conn.execute(
         "SELECT title, summary FROM sessions WHERE id = ?", (sid,)
     ).fetchone()
@@ -218,6 +216,33 @@ async def test_summarize_session_survives_invalid_json(store, caplog):
     assert len(hits) == 1
     assert hits[0]["session_id"] == sid
     assert hits[0]["title"] is None
+
+
+async def test_summarize_session_rejects_max_tokens_truncation(store, caplog):
+    """Structured outputs don't guarantee valid/complete JSON on max_tokens,
+    so a truncated response must be rejected without writing partial metadata."""
+    sid = await store.create_session("query")
+    await store.persist_turn(sid, "user", "Comparing Helix Midnight Luxe mattresses")
+    client = _fake_anthropic_client(
+        SimpleNamespace(
+            content=[
+                SimpleNamespace(
+                    type="text",
+                    text='{"title": "Truncated", "summary": "Cut off..."}',
+                )
+            ],
+            stop_reason="max_tokens",
+        )
+    )
+    with caplog.at_level(logging.WARNING, logger="meeko"):
+        await summarize_session(store, sid, client)
+    assert "stop=max_tokens" in caplog.text
+    row = store._conn.execute(
+        "SELECT title, summary FROM sessions WHERE id = ?", (sid,)
+    ).fetchone()
+    assert row == (None, None)
+    hits = await store.search_sessions("Helix")
+    assert [h["session_id"] for h in hits] == [sid]
 
 
 async def test_summarize_session_survives_missing_keys(store):
